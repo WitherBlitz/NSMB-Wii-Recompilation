@@ -493,6 +493,8 @@ void evict_tlut_object(u32 tlutObjId) noexcept;
 void invalidate_static_texture_cache() noexcept;
 // Drops every texture the static caches resolved (texture replacement switched on or off).
 void reset_static_texture_caches() noexcept;
+// Save states: the reset aurora_invalidate_textures asked for, at the start of the next frame.
+void apply_pending_texture_reset() noexcept;
 Vec2<uint32_t> logical_fb_size() noexcept;
 MappedRenderState map_logical_render_state() noexcept;
 gfx::Viewport map_logical_viewport(const gfx::Viewport& logicalViewport) noexcept;

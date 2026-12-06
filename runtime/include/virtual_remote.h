@@ -22,6 +22,8 @@
 // east and west run, north is A, Start is +, Back or left trigger is -, right shoulder or right
 // trigger shakes, right stick tilts by default. F10 > Controller settings can bind tilt left/right to
 // another input, such as LT/L2 and RT/R2.
+namespace SaveState { class Writer; class Reader; }
+
 namespace VirtualRemote {
 
 // True when `chan` should report a connected Wii Remote driven by a keyboard or gamepad.
@@ -45,4 +47,7 @@ void ReloadRemoteBindings();
 // of the phone's. The phone's are for a controller without them, or none at all.
 bool ControllerMotion();
 
+// Save states (save_state.h).
+void SaveState(::SaveState::Writer& out);
+void LoadState(::SaveState::Reader& in);
 } // namespace VirtualRemote

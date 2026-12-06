@@ -246,6 +246,10 @@ bool Paused() {
     return g_paused.load(std::memory_order_acquire);
 }
 
+void AddPausedNanoseconds(uint64_t ns) {
+    g_pausedNs.fetch_add(ns, std::memory_order_acq_rel);
+}
+
 uint64_t PausedNanoseconds() {
     return g_pausedNs.load(std::memory_order_acquire);
 }

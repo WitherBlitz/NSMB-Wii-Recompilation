@@ -6,6 +6,7 @@
 #include "netplay/game_menus.h"
 #include "netplay_session.h"
 #include "pad_combos.h"
+#include "save_state.h"
 #include "prompt_style.h"
 #include "runtime_config.h"
 #include "runtime_log.h"
@@ -617,4 +618,13 @@ void ReloadRemoteBindings() {
     LoadRemoteBindingsLocked();
 }
 
+// Save states: the per-port shake and tilt motion (the rest is read live from the pads each frame).
+void SaveState(::SaveState::Writer& out) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    out.Pod(g_motion);
+}
+void LoadState(::SaveState::Reader& in) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    in.Pod(g_motion);
+}
 } // namespace VirtualRemote

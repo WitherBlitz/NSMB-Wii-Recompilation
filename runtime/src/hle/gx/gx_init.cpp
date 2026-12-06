@@ -1,8 +1,10 @@
 // gx_init.cpp - GX Initialization and FIFO Management
 #include "gx_internal.h"
 #include "runtime_log.h"
+#include "save_state.h"
 
 #include <cstdio>
+#include <string>
 
 // Forward declarations for HLE functions used by GXInit
 extern "C" void __GX__FifoInit_8016d180();
@@ -160,6 +162,34 @@ extern "C" void __GX__PEInit_8016ee14()
     } catch (const ::Memory::AccessViolation&) {}
 }
 PPC_NATIVE_OVERRIDE_VOID(801c5280, __GX__PEInit_8016ee14, (), ());
+
+// ============================================================================
+// Save states
+// ============================================================================
+
+extern "C" void aurora_gx_get_object_ids(uint32_t* tex, uint32_t* tlut);
+extern "C" void aurora_gx_set_object_ids(uint32_t tex, uint32_t tlut);
+extern "C" bool aurora_gx_in_display_list();
+
+// Aurora's texture and TLUT object id counters: the guest's GXTexObj / GXTlutObj in a loaded state carry
+// ids from the session that saved it. Display lists are recorded into guest memory, which the state holds;
+// refused while one is being recorded (never seen: the game records them between two retraces).
+bool GX_HLE_SaveObjectIds(SaveState::Writer& out, std::string& error) {
+    if (aurora_gx_in_display_list()) {
+        error = "a display list is being recorded";
+        return false;
+    }
+    uint32_t tex = 0, tlut = 0;
+    aurora_gx_get_object_ids(&tex, &tlut);
+    out.Pod(tex);
+    out.Pod(tlut);
+    return true;
+}
+
+void GX_HLE_LoadObjectIds(SaveState::Reader& in) {
+    const uint32_t tex = in.Get<uint32_t>(), tlut = in.Get<uint32_t>();
+    if (in.Ok()) aurora_gx_set_object_ids(tex, tlut);
+}
 
 // ============================================================================
 // Display List Recording

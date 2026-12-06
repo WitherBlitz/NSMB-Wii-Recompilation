@@ -229,6 +229,15 @@ int RunEmitBuildShards(string[] argsTail)
     var nativeSources = OptionValue(argsTail, "--native-source-dir") ?? Path.Combine(root, "runtime", "src");
     var resolvedProfile = OptionValue(argsTail, "--resolved-profile");
     var retroCpp = OptionValue(argsTail, "--retro-cpp-dir");
+    // Save states: the functions emitted resumable. Without the option, a resumable_functions.inc beside the
+    // project manifest (projects/nsmbw/), so every build path (Windows, Linux, macOS, Android) gets the same.
+    var resumable = OptionValue(argsTail, "--resumable-functions");
+    if (string.IsNullOrWhiteSpace(resumable) && project is not null &&
+        Path.GetDirectoryName(Path.GetFullPath(project.SourcePath)) is { } projectDirectory &&
+        File.Exists(Path.Combine(projectDirectory, "resumable_functions.inc")))
+    {
+        resumable = Path.Combine(projectDirectory, "resumable_functions.inc");
+    }
 
     try
     {
@@ -241,8 +250,11 @@ int RunEmitBuildShards(string[] argsTail)
             nativeSourcePath,
             string.IsNullOrWhiteSpace(resolvedProfile) ? null : Path.GetFullPath(resolvedProfile),
             string.IsNullOrWhiteSpace(retroCpp) ? null : Path.GetFullPath(retroCpp),
-            NativeIndex: nativeIndex));
+            NativeIndex: nativeIndex,
+            ResumableFunctions: string.IsNullOrWhiteSpace(resumable) ? null : ResumableFunctionRewriter.LoadList(resumable)));
         Console.WriteLine("[translator] emitted stable translated build graph");
+        if (!string.IsNullOrWhiteSpace(resumable))
+            Console.WriteLine($"  resumable functions (save states): {ResumableFunctionRewriter.LoadList(resumable).Count} from {Path.GetFileName(resumable)}");
         Console.WriteLine($"  base functions: {result.BaseFunctionCount:N0}");
         Console.WriteLine($"  shared base functions: {result.SharedBaseFunctionCount:N0}");
         Console.WriteLine($"  profile-sensitive targets/callers: {result.ProfileSensitiveTargetCount:N0}/{result.ProfileSensitiveCallerCount:N0}");
@@ -3656,6 +3668,7 @@ static (string? Positional, CommandOption[] Options)? CommandSpec(string command
         new("--base-metadata", "path"),
         new("--base-functions-dir", "path"),
         new("--native-source-dir", "path"),
+        new("--resumable-functions", "path"),
         new("--resolved-profile", "path"),
         new("--retro-cpp-dir", "path"),
         new("--out", "generated/build_shards")

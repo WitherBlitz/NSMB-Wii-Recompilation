@@ -5,6 +5,7 @@
 #include "controller_button_names.h"
 #include "keybinds.h"
 #include "runtime_config.h"
+#include "runtime_log.h"
 
 #include <aurora/sdl_gamepad.h>
 #include <SDL3/SDL_gamepad.h>
@@ -16,6 +17,7 @@
 #include <array>
 #include <charconv>
 #include <cstdlib>
+#include <string>
 #include <mutex>
 #include <vector>
 
@@ -37,6 +39,16 @@ struct Port {
     uint32_t actions = 0;
 };
 std::array<Port, PAD_MAX_CONTROLLERS> g_ports;
+
+// The port's hotkeys (pad_combos.h): one chord each, held first to last, in the engine as actions
+// kHotkeyAction + hotkey (past the remote's own, which AddComboActions alone turns into buttons).
+constexpr int kHotkeyAction = 16;
+constexpr uint64_t kLeaderWaitNs = 300'000'000;  // the chord's first button waits 300 ms for the rest
+constexpr const char* kHotkeyConfigKeys[kHotkeyCount] = {"expr_open_menu", "expr_save_state", "expr_load_state"};
+constexpr const char* kHotkeyDefaults[kHotkeyCount] = {"back,start", "back,right_shoulder", "back,left_shoulder"};
+std::array<std::vector<uint32_t>, kHotkeyCount> g_hotkeys;
+std::array<uint32_t, PAD_MAX_CONTROLLERS> g_hotkeysHeld{};
+uint32_t g_hotkeyPresses = 0;  // rising edges since TakeHotkeyPresses
 
 int Code(uint32_t native) { return static_cast<int>(PADAxisButtonIdentity(native)); }
 
@@ -101,6 +113,27 @@ void LoadLocked() {
             }
         }
     }
+    // The hotkeys: [controller] expr_open_menu = "back,start" (button names, the first held first), "none"
+    // for none; absent, the default.
+    for (int hotkey = 0; hotkey < kHotkeyCount; ++hotkey) {
+        std::string text = RuntimeConfigFile::ControllerExpression(kHotkeyConfigKeys[hotkey]);
+        if (text.empty()) text = kHotkeyDefaults[hotkey];
+        g_hotkeys[hotkey].clear();
+        size_t at = 0;
+        while (text != "none" && at <= text.size()) {
+            const size_t comma = text.find(',', at);
+            const std::string name = text.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+            const uint32_t native = ParseNative(name);
+            if (native != PAD_NATIVE_BUTTON_INVALID && g_hotkeys[hotkey].size() < ComboEngine::kMaxMembers &&
+                std::none_of(g_hotkeys[hotkey].begin(), g_hotkeys[hotkey].end(),
+                             [&](uint32_t m) { return Code(m) == Code(native); })) {
+                g_hotkeys[hotkey].push_back(native);
+            }
+            if (comma == std::string::npos) break;
+            at = comma + 1;
+        }
+        if (g_hotkeys[hotkey].size() < 2) g_hotkeys[hotkey].clear();
+    }
     ++g_generation;
     Keybinds::NoteBindingsChanged();
 }
@@ -118,7 +151,8 @@ void SaveLocked(int action) {
 }
 
 bool AnyCombos() {
-    return std::any_of(g_combos.begin(), g_combos.end(), [](const auto& c) { return !c.empty(); });
+    return std::any_of(g_combos.begin(), g_combos.end(), [](const auto& c) { return !c.empty(); }) ||
+           std::any_of(g_hotkeys.begin(), g_hotkeys.end(), [](const auto& c) { return !c.empty(); });
 }
 
 bool NativePressed(SDL_Gamepad* gamepad, uint32_t native) {
@@ -178,28 +212,34 @@ void SetUpPortLocked(Port& p, const std::vector<Mapped>& mapped) {
     if (key == p.setupKey) return;
     p.setupKey = key;
     ComboEngine::Setup setup;
-    for (int action = 0; action < Keybinds::kActionCount; ++action) {
-        for (const auto& members : g_combos[action]) {
-            ComboEngine::Combo combo{action, {}};
-            for (const uint32_t native : members) {
-                combo.members.push_back(Code(native));
-                const bool dpad = std::any_of(mapped.begin(), mapped.end(), [&](const Mapped& m) {
-                    return Code(m.native) == Code(native) &&
-                           (m.padButton & (PAD_BUTTON_UP | PAD_BUTTON_DOWN | PAD_BUTTON_LEFT | PAD_BUTTON_RIGHT)) != 0;
-                });
-                if (IsStickAxis(native) || dpad) {
-                    setup.conditions.push_back(Code(native));
-                    continue;
-                }
-                const bool single = native == SDL_GAMEPAD_BUTTON_BACK ||
-                                    IsTriggerAxis(native, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) ||
-                                    IsTriggerAxis(native, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) ||
-                                    std::any_of(mapped.begin(), mapped.end(),
-                                                [&](const Mapped& m) { return Code(m.native) == Code(native); });
-                if (single) setup.singles.push_back(Code(native));
+    setup.leaderWaitNs = kLeaderWaitNs;
+    const auto add = [&](int action, const std::vector<uint32_t>& members, bool led) {
+        ComboEngine::Combo combo{action, {}};
+        if (led && !members.empty()) combo.leader = Code(members.front());
+        for (const uint32_t native : members) {
+            combo.members.push_back(Code(native));
+            const bool dpad = std::any_of(mapped.begin(), mapped.end(), [&](const Mapped& m) {
+                return Code(m.native) == Code(native) &&
+                       (m.padButton & (PAD_BUTTON_UP | PAD_BUTTON_DOWN | PAD_BUTTON_LEFT | PAD_BUTTON_RIGHT)) != 0;
+            });
+            if (IsStickAxis(native) || dpad) {
+                setup.conditions.push_back(Code(native));
+                continue;
             }
-            setup.combos.push_back(std::move(combo));
+            const bool single = native == SDL_GAMEPAD_BUTTON_BACK ||
+                                IsTriggerAxis(native, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) ||
+                                IsTriggerAxis(native, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) ||
+                                std::any_of(mapped.begin(), mapped.end(),
+                                            [&](const Mapped& m) { return Code(m.native) == Code(native); });
+            if (single) setup.singles.push_back(Code(native));
         }
+        setup.combos.push_back(std::move(combo));
+    };
+    for (int action = 0; action < Keybinds::kActionCount; ++action) {
+        for (const auto& members : g_combos[action]) add(action, members, false);
+    }
+    for (int hotkey = 0; hotkey < kHotkeyCount; ++hotkey) {
+        if (!g_hotkeys[hotkey].empty()) add(kHotkeyAction + hotkey, g_hotkeys[hotkey], true);
     }
     p.engine.Configure(std::move(setup));
 }
@@ -259,6 +299,27 @@ SDL_Gamepad* PortGamepad(uint32_t port) {
     return index >= 0 ? PADGetSDLGamepadForIndex(static_cast<u32>(index)) : nullptr;
 }
 
+// A hotkey's capture (BeginHotkeyCapture): the chord held for kHoldNs.
+constexpr uint64_t kHoldNs = 5'000'000'000;
+struct HotkeyCapture {
+    bool active = false;
+    int hotkey = 0;
+    SDL_JoystickID instance = 0;
+    std::array<bool, SDL_GAMEPAD_BUTTON_COUNT> heldAtStart{};
+    std::array<bool, SDL_GAMEPAD_AXIS_COUNT> axisReady{};
+    std::array<bool, SDL_SCANCODE_COUNT> keysAtStart{};
+    std::vector<uint32_t> held;  // in the order pressed
+    uint64_t heldSinceNs = 0;    // the first of them
+    uint64_t idleSinceNs = 0;
+} g_hotkeyCapture;
+
+void SaveHotkeyLocked(int hotkey) {
+    std::string text;
+    for (const uint32_t native : g_hotkeys[hotkey]) text += (text.empty() ? "" : ",") + ConfigName(native);
+    RuntimeConfigFile::SetControllerExpression(kHotkeyConfigKeys[hotkey], text.empty() ? "none" : text);
+    ++g_generation;
+}
+
 }  // namespace
 
 void Apply(PADStatus* pads) {
@@ -272,25 +333,42 @@ void Apply(PADStatus* pads) {
     for (uint32_t port = 0; port < PAD_MAX_CONTROLLERS; ++port) {
         Port& p = g_ports[port];
         SDL_Gamepad* gamepad = pads[port].err == PAD_ERR_NONE ? PortGamepad(port) : nullptr;
-        if (gamepad == nullptr || g_capture.active) {
+        if (gamepad == nullptr || g_capture.active || g_hotkeyCapture.active) {
             p.engine.Reset();
             p.actions = 0;
+            // During a capture every hotkey counts as held: the buttons held as it ends (the new chord, or one
+            // refused as another hotkey's) do nothing until they are let go.
+            g_hotkeysHeld[port] = gamepad != nullptr ? (1u << kHotkeyCount) - 1u : 0u;
             continue;
         }
         const std::vector<Mapped> mapped = Mappings(port);
         SetUpPortLocked(p, mapped);
         std::vector<int> held;
-        for (const auto& combos : g_combos) {
-            for (const auto& members : combos) {
-                for (const uint32_t native : members) {
-                    if (NativePressed(gamepad, native) && std::find(held.begin(), held.end(), Code(native)) == held.end()) {
-                        held.push_back(Code(native));
-                    }
+        const auto note = [&](const std::vector<uint32_t>& members) {
+            for (const uint32_t native : members) {
+                if (NativePressed(gamepad, native) && std::find(held.begin(), held.end(), Code(native)) == held.end()) {
+                    held.push_back(Code(native));
                 }
             }
+        };
+        for (const auto& combos : g_combos) {
+            for (const auto& members : combos) note(members);
         }
+        for (const auto& members : g_hotkeys) note(members);
         p.actions = p.engine.Step(held, now);
         Silence(pads[port], p, mapped, gamepad);
+        const uint32_t hotkeys = (p.actions >> kHotkeyAction) & ((1u << kHotkeyCount) - 1u);
+        g_hotkeyPresses |= hotkeys & ~g_hotkeysHeld[port];
+        // NSMBW_LOG_HOTKEYS=1: what the engine saw of the hotkeys' buttons, whenever it changes.
+        static const bool log = std::getenv("NSMBW_LOG_HOTKEYS") != nullptr;
+        static std::array<std::vector<int>, PAD_MAX_CONTROLLERS> s_lastHeld;
+        if (log && held != s_lastHeld[port]) {
+            s_lastHeld[port] = held;
+            std::string text;
+            for (const int code : held) text += " " + std::to_string(code) + (p.engine.Silenced(code) ? "(silenced)" : "");
+            RT_LOGF(RT_TAG_RUNTIME, "[hotkey] port %u held:%s -> actions 0x%08X\n", port, text.c_str(), p.actions);
+        }
+        g_hotkeysHeld[port] = hotkeys;
     }
 }
 
@@ -461,6 +539,155 @@ CaptureResult PollCapture(uint32_t& single) {
         return CaptureResult::Cancelled;
     }
     return CaptureResult::Running;
+}
+
+std::vector<uint32_t> HotkeyChord(int hotkey) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    LoadLocked();
+    return hotkey >= 0 && hotkey < kHotkeyCount ? g_hotkeys[hotkey] : std::vector<uint32_t>();
+}
+
+uint32_t TakeHotkeyPresses() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    const uint32_t presses = g_hotkeyPresses;
+    g_hotkeyPresses = 0;
+    return presses;
+}
+
+void ResetHotkeyChords() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    for (int hotkey = 0; hotkey < kHotkeyCount; ++hotkey) {
+        RuntimeConfigFile::SetControllerExpression(kHotkeyConfigKeys[hotkey], kHotkeyDefaults[hotkey]);
+    }
+    g_loaded = false;
+    LoadLocked();
+}
+
+bool BeginHotkeyCapture(int hotkey, uint32_t port) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    LoadLocked();
+    g_hotkeyCapture = {};
+    SDL_Gamepad* gamepad = port < PAD_MAX_CONTROLLERS ? PortGamepad(port) : nullptr;
+    if (gamepad == nullptr || hotkey < 0 || hotkey >= kHotkeyCount) return false;
+    HotkeyCapture& c = g_hotkeyCapture;
+    c.active = true;
+    c.hotkey = hotkey;
+    c.instance = aurora::sdl::GetGamepadID(gamepad);
+    for (int i = 0; i < SDL_GAMEPAD_BUTTON_COUNT; ++i) {
+        c.heldAtStart[i] = aurora::sdl::GetGamepadButton(gamepad, static_cast<SDL_GamepadButton>(i));
+    }
+    for (int i = 0; i < SDL_GAMEPAD_AXIS_COUNT; ++i) {
+        c.axisReady[i] = std::abs(static_cast<int>(aurora::sdl::GetGamepadAxis(gamepad, static_cast<SDL_GamepadAxis>(i)))) < kAxisRelease;
+    }
+    int count = 0;
+    const bool* keys = SDL_GetKeyboardState(&count);
+    for (int i = 0; keys != nullptr && i < std::min(count, static_cast<int>(SDL_SCANCODE_COUNT)); ++i) {
+        c.keysAtStart[i] = keys[i] || Keybinds::ScriptKeyHeld(i);
+    }
+    c.idleSinceNs = SDL_GetTicksNS();
+    return true;
+}
+
+bool HotkeyCapturing() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return g_hotkeyCapture.active;
+}
+
+void CancelHotkeyCapture() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_hotkeyCapture.active = false;
+}
+
+HotkeyCaptureResult PollHotkeyCapture(HotkeyCaptureStatus& status) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    HotkeyCapture& c = g_hotkeyCapture;
+    status = {};
+    if (!c.active) return HotkeyCaptureResult::Cancelled;
+    SDL_Gamepad* gamepad = aurora::sdl::GetGamepadFromID(c.instance);
+    if (gamepad == nullptr) {
+        c.active = false;  // unplugged meanwhile
+        return HotkeyCaptureResult::Cancelled;
+    }
+    // The keyboard's Escape (keep the chord) and Delete or Backspace (none).
+    int count = 0;
+    const bool* keys = SDL_GetKeyboardState(&count);
+    const auto keyPressed = [&](SDL_Scancode code) {
+        const bool down = (keys != nullptr && code < count && keys[code]) || Keybinds::ScriptKeyHeld(code);
+        if (!down) c.keysAtStart[code] = false;
+        return down && !c.keysAtStart[code];
+    };
+    if (keyPressed(SDL_SCANCODE_ESCAPE)) {
+        c.active = false;
+        return HotkeyCaptureResult::Cancelled;
+    }
+    if (keyPressed(SDL_SCANCODE_DELETE) | keyPressed(SDL_SCANCODE_BACKSPACE)) {
+        c.active = false;
+        g_hotkeys[c.hotkey].clear();
+        SaveHotkeyLocked(c.hotkey);
+        return HotkeyCaptureResult::Cleared;
+    }
+    // What is held now (buttons pressed since the start, sticks and triggers pushed past half), in the order
+    // they were pressed: the first leads the chord (combo_engine.h rule 6).
+    std::vector<uint32_t> now;
+    for (int i = 0; i < SDL_GAMEPAD_BUTTON_COUNT; ++i) {
+        const bool down = aurora::sdl::GetGamepadButton(gamepad, static_cast<SDL_GamepadButton>(i));
+        if (!down) c.heldAtStart[i] = false;
+        if (down && !c.heldAtStart[i]) now.push_back(static_cast<uint32_t>(i));
+    }
+    for (int i = 0; i < SDL_GAMEPAD_AXIS_COUNT; ++i) {
+        const int value = aurora::sdl::GetGamepadAxis(gamepad, static_cast<SDL_GamepadAxis>(i));
+        if (std::abs(value) < kAxisRelease) c.axisReady[i] = true;
+        const bool trigger = i == SDL_GAMEPAD_AXIS_LEFT_TRIGGER || i == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER;
+        if (c.axisReady[i] && std::abs(value) >= kAxisPress && (!trigger || value > 0)) {
+            now.push_back(PADEncodeAxisButton(static_cast<uint32_t>(i), value < 0));
+        }
+    }
+    const auto has = [](const std::vector<uint32_t>& list, uint32_t native) {
+        return std::any_of(list.begin(), list.end(), [&](uint32_t m) { return Code(m) == Code(native); });
+    };
+    // Let go of one: what is still held keeps its order; a new one goes last.
+    c.held.erase(std::remove_if(c.held.begin(), c.held.end(), [&](uint32_t m) { return !has(now, m); }), c.held.end());
+    const bool changed = std::any_of(now.begin(), now.end(), [&](uint32_t n) { return !has(c.held, n); });
+    for (const uint32_t native : now) {
+        if (!has(c.held, native)) c.held.push_back(native);
+    }
+    const uint64_t t = SDL_GetTicksNS();
+    if (c.held.empty()) {
+        c.heldSinceNs = 0;
+        if (t - c.idleSinceNs >= kCaptureTimeoutNs) {
+            c.active = false;
+            return HotkeyCaptureResult::Cancelled;
+        }
+        return HotkeyCaptureResult::Running;
+    }
+    c.idleSinceNs = t;
+    if (c.heldSinceNs == 0 || changed) c.heldSinceNs = t;  // the count starts again with each change
+    status.held = MembersLabel(c.held);
+    status.heldButtons = c.held;
+    status.secondsLeft = static_cast<int>((kHoldNs - std::min(kHoldNs, t - c.heldSinceNs) + 999'999'999) / 1'000'000'000);
+    if (t - c.heldSinceNs < kHoldNs) return HotkeyCaptureResult::Running;
+    // Held for 5 seconds: this is the chord, unless it can't be one.
+    c.active = false;
+    if (c.held.size() < 2 || c.held.size() > ComboEngine::kMaxMembers) {
+        status.refusal = "Hold two or three buttons together.";
+        return HotkeyCaptureResult::Refused;
+    }
+    for (int other = 0; other < kHotkeyCount; ++other) {
+        const auto& chord = g_hotkeys[other];
+        if (other == c.hotkey || chord.size() != c.held.size()) continue;
+        if (std::all_of(chord.begin(), chord.end(), [&](uint32_t m) { return has(c.held, m); })) {
+            status.takenBy = other;  // the window names it
+            return HotkeyCaptureResult::Taken;
+        }
+    }
+    g_hotkeys[c.hotkey] = c.held;
+    g_hotkeysHeld.fill((1u << kHotkeyCount) - 1u);  // a chord still held now is not a press of it: let go first
+    SaveHotkeyLocked(c.hotkey);
+    return HotkeyCaptureResult::Set;
+}
+
+std::string ChordLabel(const std::vector<uint32_t>& members) {
+    return MembersLabel(members);
 }
 
 } // namespace PadCombos

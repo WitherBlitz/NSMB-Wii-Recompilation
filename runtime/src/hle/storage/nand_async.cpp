@@ -4,6 +4,7 @@
 // Shared state and helpers live in nand_internal.h.
 
 #include "nand_internal.h"
+#include "save_state.h"
 
 // Guest callback dispatch: host NAND work completes synchronously, so an "async" call just
 // queues its guest completion callback here and an HLE pump dispatches it later.
@@ -16,6 +17,21 @@ struct PendingNandCallback {
 
 static std::mutex g_pendingNandCallbackMutex;
 static std::deque<PendingNandCallback> g_pendingNandCallbacks;
+
+// Save states: completions queued for the guest and not yet run.
+void NAND_HLE_SaveAsyncState(SaveState::Writer& out) {
+    std::lock_guard<std::mutex> lock(g_pendingNandCallbackMutex);
+    out.Pod(uint32_t(g_pendingNandCallbacks.size()));
+    for (const auto& cb : g_pendingNandCallbacks) out.Pod(cb);
+}
+
+void NAND_HLE_LoadAsyncState(SaveState::Reader& in) {
+    std::lock_guard<std::mutex> lock(g_pendingNandCallbackMutex);
+    g_pendingNandCallbacks.clear();
+    for (uint32_t i = 0, n = in.Get<uint32_t>(); i < n && in.Ok(); ++i) {
+        g_pendingNandCallbacks.push_back(in.Get<PendingNandCallback>());
+    }
+}
 
 static void DispatchNandCallback(CpuContext* cpu, uint32_t callbackPtr, int32_t result, uint32_t commandBlock) {
     if (callbackPtr == 0) {

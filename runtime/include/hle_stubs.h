@@ -1,4 +1,5 @@
 #pragma once
+#include <string>
 
 #include "abi_bridge.h"
 
@@ -25,6 +26,23 @@ uint64_t VI_HLE_IdleNanosTotal();
 // Deterministic mode (det_clock.h): the virtual tick of the next VI retrace, DetClock::kNever
 // before VIInit.
 uint64_t VI_HLE_DetNextRetraceTicks();
+// Save states (standalone_save_state.cpp): each HLE module's host-side state; the rest is guest memory.
+namespace SaveState { class Writer; class Reader; }
+void VI_HLE_SaveState(SaveState::Writer& out);
+void VI_HLE_LoadState(SaveState::Reader& in);
+void OS_HLE_SaveState(SaveState::Writer& out);
+void OS_HLE_LoadState(SaveState::Reader& in);
+void AI_HLE_SaveState(SaveState::Writer& out);
+void AI_HLE_LoadState(SaveState::Reader& in);
+void KPAD_HLE_SaveState(SaveState::Writer& out);
+void KPAD_HLE_LoadState(SaveState::Reader& in);
+void KPAD_HLE_PollMenuInput();  // kpad.cpp: player 1's remote for the Settings window over the held game
+bool NAND_HLE_SaveState(SaveState::Writer& out, std::string& error);
+void NAND_HLE_LoadState(SaveState::Reader& in);
+void NAND_HLE_SaveAsyncState(SaveState::Writer& out);
+void NAND_HLE_LoadAsyncState(SaveState::Reader& in);
+bool GX_HLE_SaveObjectIds(SaveState::Writer& out, std::string& error);
+void GX_HLE_LoadObjectIds(SaveState::Reader& in);
 // Single owner of the Aurora frame presentation sequence (seal, optional pace
 // to the VI retrace boundary, pre-warm the next frame). paceToRetrace is true
 // for the GXCopyDisp producer path and false for retrace-context presents.

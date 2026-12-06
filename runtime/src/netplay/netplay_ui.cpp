@@ -20,6 +20,10 @@
 #include "prompt_style.h"
 #include "test_pad.h"
 #include "keybinds.h"
+#include "pad_combos.h"
+#include "port_hotkeys.h"
+#include "standalone_save_state.h"
+#include "det_clock.h"
 #include "settings_overlay.h"
 #include "ui_text.h"
 #include "updater.h"
@@ -40,6 +44,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -118,6 +124,8 @@ double g_settingsOpenedAt = -10.0;
 bool g_settingsClosing = false;
 double g_settingsClosingAt = -10.0;
 float g_settingsFit = 1.0f;  // the Settings window's scale to fit across a narrow screen (DrawSettings)
+// Opened from play (ToggleSettingsFromPlay): the game is held while it is up (vi.cpp), until it has closed.
+std::atomic<bool> g_settingsHeld{false};
 // The settings window closed: the pause window's Settings button gets the cursor back (below).
 void NotifySettingsClosed();
 
@@ -1557,9 +1565,10 @@ std::atomic<bool> g_touchControlsToggled{false};  // the Keybinds tab's Touch Co
 // Mods, the last tab, only on the original game (GameFolder::RetailDisc): a modded disc has none.
 // The window keeps its tab while the game runs (g_settingsTab); Mods stays last, so a modded disc's window
 // simply has one tab fewer (SettingsTabs).
-enum SettingsTab { kTabDisplay, kTabGraphics, kTabAudio, kTabKeybinds, kTabGameplay, kTabLanguage, kTabMods };
+// States: save states (standalone_save_state.h) and the port's hotkeys (port_hotkeys.h).
+enum SettingsTab { kTabDisplay, kTabGraphics, kTabAudio, kTabKeybinds, kTabGameplay, kTabStates, kTabLanguage, kTabMods };
 int g_settingsTab = kTabDisplay;
-constexpr int kMaxSettingsTabs = 7;
+constexpr int kMaxSettingsTabs = 8;
 
 int SettingsTabs() {
     return GameFolder::RetailDisc() ? kMaxSettingsTabs : kMaxSettingsTabs - 1;
@@ -1891,7 +1900,8 @@ std::string TrWith(const char* english, const std::string& value) {
 
 bool TouchControlsTab();
 
-enum class CheatAsk { None, Lives, PowerUp };
+// LoadState: the States tab's Load State asks first too (what was played since the state is lost).
+enum class CheatAsk { None, Lives, PowerUp, LoadState };
 extern CheatAsk g_cheatAsk;
 extern int g_cheatAskReturn;
 
@@ -1912,6 +1922,7 @@ const char* TabHelp() {
                : settings_overlay::ControllerConnected() ? "Which controller buttons play the Wii Remote's buttons."
                                                           : "Which keys play the Wii Remote's buttons.";
     case kTabGameplay: return "Optional helpers; LAN play always keeps the game's own rules.";
+    case kTabStates: return "Save the game as it is right now, and come back to that moment.";
     case kTabMods: return "Mods that change the game.";
     default: return "The language of the game's text and these menus.";
     }
@@ -1923,10 +1934,10 @@ void DrawSettingsTabs(const Canvas& c) {
                                            settings_overlay::ControllerConnected() ? "Controller"
                                            : kTouchToggle                          ? "Controls"
                                                                                    : "Keybinds",
-                                           "Gameplay", "Language", "Mods"};
-    // Seven tabs 101 wide, 107 apart (six, without Mods, 116 wide, 124 apart): the window's width.
+                                           "Gameplay", "States", "Language", "Mods"};
+    // The tabs share the window's width (749 units): eight 88 wide, 94 apart; seven (no Mods) 101 and 107.
     const int tabs = SettingsTabs();
-    const float step = tabs == kMaxSettingsTabs ? 107.0f : 124.0f, w = tabs == kMaxSettingsTabs ? 101.0f : 116.0f;
+    const float step = 749.0f / static_cast<float>(tabs), w = step - 6.0f;
     constexpr float kMargin = 8.0f;
     // Every tab's name at one size: the largest the longest of them fits (PauseButton's fit, which makes the
     // size kSettingsTextGrow bigger itself).
@@ -2170,7 +2181,21 @@ int g_powerUpGivenAt = -1;   // the frame Power-Up was last pressed, for its not
 CheatAsk g_cheatAsk = CheatAsk::None;
 int g_cheatAskReturn = 0;  // the tab's cursor row, back to it after the answer
 
+void CloseSettings();
+
+// The States tab's Save and Load: the window closes first, so the state is the game's, without the window
+// (opened from play, the game goes on from where it was held; from the pause window, it is the pause window).
+void SaveStateFromWindow() {
+    CloseSettings();
+    StandaloneState::RequestSave();
+}
+
 void DoCheat(CheatAsk cheat) {
+    if (cheat == CheatAsk::LoadState) {
+        CloseSettings();
+        StandaloneState::RequestLoad();
+        return;
+    }
     if (cheat == CheatAsk::Lives) {
         RuntimeConfigFile::SetInfiniteLives(true);
         g_settingsChanged = true;
@@ -2186,7 +2211,7 @@ void DoCheat(CheatAsk cheat) {
 }
 
 void AskCheat(CheatAsk cheat) {
-    if (RuntimeConfigFile::FileCheated(GameplayOptions::ActiveFile())) {
+    if (cheat != CheatAsk::LoadState && RuntimeConfigFile::FileCheated(GameplayOptions::ActiveFile())) {
         DoCheat(cheat);
         return;
     }
@@ -2200,8 +2225,13 @@ void DrawCheatAsk(const Canvas& c) {
     Veil(c);
     constexpr float kHeight = 250.0f;
     Window(c, kHeight, 600.0f);
-    Text(c, "Are you sure?", 0, 62, 32);
-    Text(c, "This will mark your save as cheated.", 0, 16, 24);
+    if (g_cheatAsk == CheatAsk::LoadState) {
+        Text(c, "Load the saved state?", 0, 62, 32);
+        Text(c, "What you played since it was saved is lost.", 0, 16, 24);
+    } else {
+        Text(c, "Are you sure?", 0, 62, 32);
+        Text(c, "This will mark your save as cheated.", 0, 16, 24);
+    }
     // Yes and No keep one size, chosen or not (ButtonPair's chosen one breathes).
     const float y = -kHeight / 2 + 43.0f;
     Button(c, "Yes", -126, y, 232, g_ui.cursor == 0, true, g_ui.frame, 30.0f, 53.0f, 1.0f);
@@ -2345,6 +2375,216 @@ void DrawGameplayTab(const Canvas& c) {
             }
         }
         Text(c, status, 0, kSettingsNoteY + 21.0f, size, 1, bt.active ? 0xC8F0B0FFu : 0xFFF0B0FFu);
+    }
+}
+
+// ---------------------------------------------------------------- the States tab
+// Save State and Load State (standalone_save_state.h: one slot, States/quick.state), then the port's hotkeys
+// (port_hotkeys.h), each a row of two buttons, its keys and its controller buttons (no keyboard column on
+// Android), set by holding them for 5 seconds; then Defaults. Cursor rows: 1 Save, 2 Load, then two per
+// hotkey (keys, buttons; one on Android), then Defaults.
+#if defined(__ANDROID__)
+constexpr bool kStatesKeys = false;
+#else
+constexpr bool kStatesKeys = true;
+#endif
+constexpr int kStatesSave = 1, kStatesLoad = 2, kStatesFirstHotkey = 3;
+constexpr int kStatesColumns = kStatesKeys ? 2 : 1;
+constexpr int kStatesDefaults = kStatesFirstHotkey + PortHotkeys::kCount * kStatesColumns;
+// The hotkeys in the rows' order: Save State, Load State, then the Settings window.
+constexpr int kStatesHotkeys[PortHotkeys::kCount] = {PortHotkeys::kSaveState, PortHotkeys::kLoadState, PortHotkeys::kMenu};
+
+struct StatesCell { int hotkey = -1; bool pad = false; };
+StatesCell StatesCellAt(int cursor) {
+    if (cursor < kStatesFirstHotkey || cursor >= kStatesDefaults) return {};
+    const int index = cursor - kStatesFirstHotkey;
+    return {kStatesHotkeys[index / kStatesColumns], !kStatesKeys || index % kStatesColumns == 1};
+}
+int StatesCursorFor(int hotkey, bool pad) {
+    for (int row = 0; row < PortHotkeys::kCount; ++row) {
+        if (kStatesHotkeys[row] == hotkey) return kStatesFirstHotkey + row * kStatesColumns + (pad && kStatesKeys ? 1 : 0);
+    }
+    return kStatesSave;
+}
+
+// A hotkey being set: the panel over the window counts down while it is held (PollStatesCapture).
+struct StatesCapture {
+    bool active = false;
+    int hotkey = 0;
+    bool pad = false;
+    std::string held;
+    int secondsLeft = 0;
+};
+StatesCapture g_statesCapture;
+std::string g_statesNote;    // the last capture's outcome ("Those buttons are already Save State's.")
+int g_statesNoteFrame = -1000;
+
+bool StatesCapturing() { return g_statesCapture.active; }
+
+// When the quick slot was written, "Saved today at 21:30" (another day: its date), or that there is none.
+std::string QuickSlotLine() {
+    std::error_code ec;
+    const std::filesystem::path path = StandaloneState::QuickSlotPath();
+    const auto written = std::filesystem::last_write_time(path, ec);
+    if (ec) return UiText::Tr("No state saved yet.");
+    const auto system = std::chrono::system_clock::now() +
+                        std::chrono::duration_cast<std::chrono::system_clock::duration>(
+                            written - std::filesystem::file_time_type::clock::now());
+    const std::time_t then = std::chrono::system_clock::to_time_t(system);
+    const std::time_t now = std::time(nullptr);
+    std::tm local{}, today{};
+#if defined(_WIN32)
+    localtime_s(&local, &then);
+    localtime_s(&today, &now);
+#else
+    localtime_r(&then, &local);
+    localtime_r(&now, &today);
+#endif
+    char text[64];
+    if (local.tm_year == today.tm_year && local.tm_yday == today.tm_yday) {
+        std::strftime(text, sizeof(text), "%H:%M", &local);
+        return TrWith("Saved today at %s.", text);
+    }
+    std::strftime(text, sizeof(text), "%Y-%m-%d %H:%M", &local);
+    return TrWith("Saved %s.", text);
+}
+
+void DrawStatesCapture(const Canvas& c) {
+    g_hits.clear();  // the panel takes the input until it is done
+    Veil(c);
+    constexpr float kHeight = 270.0f;
+    Window(c, kHeight, 640.0f);
+    const StatesCapture& s = g_statesCapture;
+    Text(c, std::string(UiText::Tr(PortHotkeys::Name(s.hotkey))) + (s.pad ? UiText::Tr(": Controller") : UiText::Tr(": Keyboard")),
+         0, 92, 30);
+    if (s.held.empty()) {
+        Text(c, s.pad ? "Hold two or three buttons, the first one first." : "Hold the keys: one, two or three.", 0, 40, 24);
+        Text(c, "Escape keeps the old ones; Backspace leaves none.", 0, 4, 22, 1, kLabelDim);
+    } else {
+        Text(c, s.held, 0, 40, 28);
+        Text(c, TrWith("Keep holding: %s", std::to_string(std::max(1, s.secondsLeft))), 0, 0, 26, 1, 0xFFF0B0FFu);
+    }
+    Text(c, "Let go of everything to start again.", 0, -60, 20, 1, kLabelDim);
+}
+
+void BeginStatesCapture(int hotkey, bool pad) {
+    if (pad) {
+        if (!PadCombos::BeginHotkeyCapture(hotkey, 0)) {
+            g_statesNote = UiText::Tr("Connect a controller to set its buttons.");
+            g_statesNoteFrame = g_ui.frame;
+            return;
+        }
+    } else {
+        PortHotkeys::BeginKeyCapture(hotkey);
+    }
+    g_statesCapture = {true, hotkey, pad, {}, 5};
+    RT_LOGF(RT_TAG_RUNTIME, "[hotkey] setting %s's %s\n", PortHotkeys::Name(hotkey), pad ? "buttons" : "keys");
+}
+
+// Once a frame while a capture is under way (HandleSettingsInput): the countdown, then the outcome.
+void PollStatesCapture() {
+    StatesCapture& s = g_statesCapture;
+    if (!s.active) return;
+    std::string note;
+    bool done = true;
+    if (s.pad) {
+        PadCombos::HotkeyCaptureStatus status;
+        switch (PadCombos::PollHotkeyCapture(status)) {
+        case PadCombos::HotkeyCaptureResult::Running: done = false; break;
+        case PadCombos::HotkeyCaptureResult::Set: note = TrWith("Set: %s", PortHotkeys::PadLabel(s.hotkey)); break;
+        case PadCombos::HotkeyCaptureResult::Cleared: note = UiText::Tr("No buttons now."); break;
+        case PadCombos::HotkeyCaptureResult::Cancelled: break;
+        case PadCombos::HotkeyCaptureResult::Refused: note = UiText::Tr(status.refusal.c_str()); break;
+        case PadCombos::HotkeyCaptureResult::Taken:
+            note = TrWith("Those buttons are already %s's.", UiText::Tr(PortHotkeys::Name(status.takenBy)));
+            break;
+        }
+        s.held = PortHotkeys::ButtonsLabel(status.heldButtons);
+        s.secondsLeft = status.secondsLeft;
+    } else {
+        PortHotkeys::KeyCaptureStatus status;
+        switch (PortHotkeys::PollKeyCapture(status)) {
+        case PortHotkeys::KeyCaptureResult::Running: done = false; break;
+        case PortHotkeys::KeyCaptureResult::Set: note = TrWith("Set: %s", PortHotkeys::KeyLabel(s.hotkey)); break;
+        case PortHotkeys::KeyCaptureResult::Cleared: note = UiText::Tr("No keys now."); break;
+        case PortHotkeys::KeyCaptureResult::Cancelled: break;
+        case PortHotkeys::KeyCaptureResult::Refused: note = status.refusal; break;
+        }
+        s.held = status.held;
+        s.secondsLeft = status.secondsLeft;
+    }
+    if (!done) return;
+    s.active = false;
+    RT_LOGF(RT_TAG_RUNTIME, "[hotkey] %s %s: %s\n", PortHotkeys::Name(s.hotkey), s.pad ? "buttons" : "keys",
+            note.empty() ? "unchanged" : note.c_str());
+    if (!note.empty()) {
+        g_statesNote = note;
+        g_statesNoteFrame = g_ui.frame;
+    }
+    // The inputs the capture took stay out of the window until let go (the next press is a fresh one).
+    g_ui.heldFromMenu |= g_ui.prevHold;
+}
+
+void DrawStatesTab(const Canvas& c) {
+    const int row = SettingsRow();
+    const std::string unavailable = StandaloneState::Unavailable();
+    const bool slot = [] {
+        std::error_code ec;
+        return std::filesystem::exists(StandaloneState::QuickSlotPath(), ec);
+    }();
+    SettingsRows rows(c, 2 + PortHotkeys::kCount + 1);  // Save, Load, a row per hotkey, Defaults
+    rows.AddButton("Save State", UiText::Tr("Save"), kStatesSave, unavailable.empty());
+    rows.AddButton("Load State", UiText::Tr("Load"), kStatesLoad, unavailable.empty() && slot);
+    for (int index = 0; index < PortHotkeys::kCount; ++index) {
+        const int hotkey = kStatesHotkeys[index];
+        const int first = kStatesFirstHotkey + index * kStatesColumns;
+        const float y = rows.Next(first);
+        const std::string label = TrWith("%s Hotkey", UiText::Tr(PortHotkeys::Name(hotkey)));
+        rows.Label(label.c_str(), y, row >= first && row < first + kStatesColumns ? row : first, 0.92f);
+        if (kStatesKeys) {
+            const float half = kColW / 2.0f - 3.0f;
+            const float keysX = kColX0 + half / 2.0f, padX = kColX1 - half / 2.0f;
+            PauseButton(c, first, PortHotkeys::KeyLabel(hotkey), keysX, y, half, rows.rowH, row == first, true,
+                        rows.buttonSize * 0.9f, false, 0.0f);
+            AddHit(keysX, y, half + 4, rows.step - 2, first);
+            PauseButton(c, first + 1, PortHotkeys::PadLabel(hotkey), padX, y, half, rows.rowH, row == first + 1, true,
+                        rows.buttonSize * 0.9f, false, 0.0f);
+            AddHit(padX, y, half + 4, rows.step - 2, first + 1);
+        } else {
+            PauseButton(c, first, PortHotkeys::PadLabel(hotkey), kColX, y, kColW, rows.rowH, row == first, true,
+                        rows.buttonSize, false, 0.0f);
+            AddHit(kColX, y, kColW + 6, rows.step - 2, first);
+        }
+    }
+    rows.AddButton("Defaults", UiText::Tr("Reset"), kStatesDefaults, true);
+
+    const StatesCell cell = StatesCellAt(row);
+    std::string note;
+    if (!unavailable.empty() && (row == kStatesSave || row == kStatesLoad)) {
+        note = UiText::Tr(unavailable.c_str());
+    } else if (g_ui.frame - g_statesNoteFrame < 240 && !g_statesNote.empty()) {
+        note = g_statesNote;
+    } else if (row == kStatesSave) {
+        const std::string how = PortHotkeys::HowToPress(PortHotkeys::kSaveState);
+        note = how.empty() ? UiText::Tr("Saves the game as it is right now, over the last state.")
+                           : TrWith("Saves the game as it is right now. In play: %s.", how);
+    } else if (row == kStatesLoad) {
+        const std::string how = PortHotkeys::HowToPress(PortHotkeys::kLoadState);
+        note = how.empty() ? UiText::Tr("Back to the moment the state was saved.")
+                           : TrWith("Back to the moment the state was saved. In play: %s.", how);
+    } else if (cell.hotkey >= 0 && cell.pad) {
+        note = UiText::Tr("Press, then hold the buttons together for 5 seconds, the first one first.");
+    } else if (cell.hotkey >= 0) {
+        note = UiText::Tr("Press, then hold the keys together for 5 seconds.");
+    } else if (row == kStatesDefaults) {
+        note = UiText::Tr("Keys F1, F5 and F9; buttons View + Start, View + RB and View + LB.");
+    } else {
+        note = TabHelp();
+    }
+    HelpLine(c, note);
+    if (row == kStatesSave || row == kStatesLoad) {
+        // The slot's time over the help line.
+        Text(c, QuickSlotLine(), 0, kSettingsNoteY + 21.0f, 18.0f, 1, slot ? 0xC8F0B0FFu : 0xFFF0B0FFu);
     }
 }
 
@@ -2755,6 +2995,8 @@ void DrawSettings(const Canvas& outer) {
         DrawKeybindsTab(c);
     } else if (g_settingsTab == kTabGameplay) {
         DrawGameplayTab(c);
+    } else if (g_settingsTab == kTabStates) {
+        DrawStatesTab(c);
     } else if (g_settingsTab == kTabMods) {
         DrawModsTab(c);
     } else {
@@ -2767,6 +3009,9 @@ void DrawSettings(const Canvas& outer) {
     }
     if (g_cheatAsk != CheatAsk::None) {
         DrawCheatAsk(c);
+    }
+    if (StatesCapturing()) {
+        DrawStatesCapture(c);
     }
     if ((g_settingsTab != kTabDisplay && g_settingsTab != kTabGraphics && g_settingsTab != kTabGameplay) ||
         g_settingsClosing) {
@@ -2802,8 +3047,16 @@ void CloseSettings() {
 
 void FinishCloseSettings() {
     g_settingsClosing = false;
+    if (StatesCapturing()) {
+        g_statesCapture.active = false;
+        PadCombos::CancelHotkeyCapture();
+        PortHotkeys::CancelKeyCapture();
+    }
     Show(Screen::None);
     NotifySettingsClosed();
+    if (g_settingsHeld.exchange(false)) {
+        RT_LOGF(RT_TAG_RUNTIME, "[menu] Settings closed: the game goes on\n");
+    }
     if (g_ui.settingsFromPause) {
         g_ui.settingsFromPause = false;  // back to the pause menu, as it was
         return;
@@ -2834,7 +3087,7 @@ void HandleSettings(bool left, bool right, bool up, bool down, bool confirm, boo
     if (g_settingsClosing || g_ui.settingsWaitGame) {
         return;
     }
-    const bool capturing = Keybinds::Capturing() >= 0 || settings_overlay::ControllerCapturing() >= 0;
+    const bool capturing = Keybinds::Capturing() >= 0 || settings_overlay::ControllerCapturing() >= 0 || StatesCapturing();
     const bool asking = g_cheatAsk != CheatAsk::None;
     const int tab = g_settingsTab, cursor = g_ui.cursor;
     const bool invalid = confirm && !capturing && !asking && SettingsChoiceInvalid();
@@ -2880,6 +3133,10 @@ void HandleSettingsInput(bool left, bool right, bool up, bool down, bool confirm
     }
     if (settings_overlay::ControllerCapturing() >= 0) {
         settings_overlay::PollControllerCapture();  // likewise the controller's buttons
+        return;
+    }
+    if (StatesCapturing()) {
+        PollStatesCapture();  // a hotkey being set takes the keyboard or the controller
         return;
     }
     if (HandleCheatAsk(left, right, confirm, back)) {
@@ -3044,6 +3301,37 @@ void HandleSettingsInput(bool left, bool right, bool up, bool down, bool confirm
             Keybinds::SetReverseTilt(!Keybinds::ReverseTilt());
         } else if ((confirm || left || right) && cursor == kTouchSmartSpin) {
             Keybinds::SetSmartSpin(!Keybinds::SmartSpin());
+        }
+        return;
+    }
+    if (g_settingsTab == kTabStates) {
+        // Save, Load, then a row per hotkey (keys on the left, buttons on the right), then Defaults.
+        cursor = std::min(cursor, kStatesDefaults);
+        const StatesCell cell = StatesCellAt(cursor);
+        if (up) {
+            cursor = cell.hotkey >= 0 ? (cursor - kStatesColumns < kStatesFirstHotkey ? kStatesLoad : cursor - kStatesColumns)
+                     : cursor == kStatesDefaults ? kStatesDefaults - kStatesColumns
+                                                 : cursor - 1;
+        } else if (down) {
+            cursor = cell.hotkey >= 0 ? std::min(kStatesDefaults, cursor + kStatesColumns)
+                     : cursor == kStatesLoad ? kStatesFirstHotkey
+                                             : std::min(kStatesDefaults, cursor + 1);
+        } else if ((left || right) && cell.hotkey >= 0 && kStatesKeys) {
+            cursor = StatesCursorFor(cell.hotkey, right);
+        }
+        if (!confirm) return;
+        const std::string unavailable = StandaloneState::Unavailable();
+        if (cursor == kStatesSave && unavailable.empty()) {
+            SaveStateFromWindow();
+        } else if (cursor == kStatesLoad && unavailable.empty()) {
+            std::error_code ec;
+            if (std::filesystem::exists(StandaloneState::QuickSlotPath(), ec)) AskCheat(CheatAsk::LoadState);
+        } else if (cell.hotkey >= 0) {
+            BeginStatesCapture(cell.hotkey, cell.pad);
+        } else if (cursor == kStatesDefaults) {
+            PortHotkeys::ResetDefaults();
+            g_statesNote = UiText::Tr("Keys and buttons are back to their defaults.");
+            g_statesNoteFrame = g_ui.frame;
         }
         return;
     }
@@ -3322,7 +3610,7 @@ void HandleEvents(const NetplayLobby::Snapshot& lobby) {
     // A controller's L and R step through the settings tabs (wrapping), wherever the cursor is.
     const int shoulder = settings_overlay::ControllerShoulderPressed();
     if (shoulder != 0 && g_ui.screen == Screen::Settings && Keybinds::Capturing() < 0 &&
-        settings_overlay::ControllerCapturing() < 0 && g_cheatAsk == CheatAsk::None) {
+        settings_overlay::ControllerCapturing() < 0 && !StatesCapturing() && g_cheatAsk == CheatAsk::None) {
         g_settingsTab = (g_settingsTab + shoulder + SettingsTabs()) % SettingsTabs();
         g_ui.cursor = 0;
         CloseDropdown();
@@ -4498,6 +4786,37 @@ void Draw() {
     case Screen::None:
         break;
     }
+    // A save state's outcome ("State saved", "Couldn't load the state: ..."), for 3 seconds, at the top.
+    if (const std::string notice = StandaloneState::Notice(); !notice.empty() && g_ui.screen != Screen::Settings) {
+        const bool failed = notice.rfind("Couldn't", 0) == 0 || notice.rfind("No saved", 0) == 0;
+        Banner(Canvas{list, c.view, 1.0f}, notice, failed ? 0xFFF0B0FFu : 0xFFFFFFFFu, 196.0f);
+    }
+}
+
+void ToggleSettingsFromPlay() {
+    if (g_ui.screen == Screen::Settings) {
+        if (!g_settingsClosing && !StatesCapturing() && Keybinds::Capturing() < 0 &&
+            settings_overlay::ControllerCapturing() < 0) {
+            CloseSettings();
+        }
+        return;
+    }
+    if (g_ui.screen != Screen::None || NetplaySession::Active() || DetClock::Enabled()) {
+        return;  // another of these menus is up, or LAN play (every device must run the same frames)
+    }
+    g_ui.settingsFromPause = true;  // closing goes back to the game, not to the file select's gear
+    g_ui.settingsWaitGame = false;
+    g_settingsHeld = true;
+    Show(Screen::Settings);
+    RT_LOGF(RT_TAG_RUNTIME, "[menu] Settings opened from play: the game is held\n");
+}
+
+bool GameHeldForMenu() {
+    return g_settingsHeld.load(std::memory_order_acquire);
+}
+
+bool MenuUp() {
+    return g_ui.screen != Screen::None;
 }
 
 void FilterGameInput(uint32_t chan, WiiRemoteInput::KpadSample& sample) {

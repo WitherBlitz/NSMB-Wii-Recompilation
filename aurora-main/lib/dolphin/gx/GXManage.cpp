@@ -515,3 +515,9 @@ void __GXSetMatrixIndex(GXAttr matIdxAttr) {
   __gx->bpSent = 0;
 }
 };
+
+// Save states: everything queued so far decoded (the GX thread included), with no guest callback, before a
+// load replaces the guest memory the queued commands may still point into.
+extern "C" void aurora_gx_sync() { aurora::gx::fifo::drain(); }
+// Save states: refused while a display list is being recorded.
+extern "C" bool aurora_gx_in_display_list() { return aurora::gx::fifo::in_display_list(); }

@@ -5,6 +5,7 @@
 #include "gfx/efb_ram_copy.hpp"
 #include "gfx/texture_replacement.hpp"
 #include "gx/fifo.hpp"
+#include "gx/gx.hpp"
 #include "gx/shader_info.hpp"
 #include "imgui.hpp"
 #include "webgpu/gpu.hpp"
@@ -2111,6 +2112,11 @@ void aurora_shutdown() { aurora::shutdown(); }
 const AuroraEvent* aurora_update() { return aurora::update(); }
 bool aurora_begin_frame() { return aurora::begin_frame(); }
 void aurora_end_frame() { aurora::end_frame(); }
+void aurora_present_last_display_copy() {
+#ifdef AURORA_ENABLE_GX
+  aurora::gx::set_display_copy_present_source();
+#endif
+}
 void aurora_set_frame_worker_wait_callback(AuroraFrameWorkerWaitCallback callback) {
   aurora::g_frameWorkerWaitCallback.store(callback, std::memory_order_release);
 }

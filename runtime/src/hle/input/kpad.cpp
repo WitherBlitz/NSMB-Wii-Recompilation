@@ -1,4 +1,5 @@
 #include "netplay_ui.h"
+#include "save_state.h"
 #include "settings_overlay.h"
 #include "host_suspend.h"
 #include "hle/gameplay_options.h"
@@ -339,6 +340,17 @@ void FilterPassthroughStatus(uint32_t chan, uint32_t statusPtr, int32_t count) {
 }
 
 } // namespace
+
+// Save states: KPAD's per-channel filters and button-repeat timers.
+void KPAD_HLE_SaveState(SaveState::Writer& out) { out.Pod(g_channels); }
+void KPAD_HLE_LoadState(SaveState::Reader& in) { in.Pod(g_channels); }
+
+// The Settings window over the held game (vi.cpp): player 1's remote read as the game's KPADRead would, so the
+// window gets its buttons (FilterGameInput) while the game reads nothing.
+void KPAD_HLE_PollMenuInput() {
+    WiiRemoteInput::KpadSample sample;
+    ReadSample(0, sample);
+}
 
 // KPADRead: fills KPADStatus[0] for `chan` from the Bluetooth remote, returns the entry count.
 extern "C" int32_t KPAD__Read_HLE(uint32_t chan, uint32_t statusPtr, uint32_t count)

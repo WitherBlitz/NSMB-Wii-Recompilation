@@ -177,6 +177,29 @@ Things that are specific to Newer:
   game it finds by itself beside it is `game-newer`, not `game`. So both programs can share one folder
   (releases name them `NSMBW` and `NewerSMBW`).
 
+## Save states
+
+A state is the guest's memory and the HLE modules' host state, plus each guest thread's call chain
+(`runtime/src/standalone_save_state.cpp`, `save_state.cpp`). It is taken in the scheduler's idle loop,
+where every thread waits in an HLE wait (VIWaitForRetrace, OSReceiveMessage, OSSleepThread, OSLockMutex or a
+thread that suspended itself). A load re-enters each thread's chain at the call sites the state recorded,
+through functions the translator emits resumable: the ones in
+[`resumable_functions.inc`](resumable_functions.inc), which `emit-build-shards` picks up from beside the
+project manifest by itself (`--resumable-functions` names another list). The runtime includes the same
+file, so a scene whose chain has a function missing from it refuses to save, naming the function
+("function 0x... not resumable"). Add it there and run the shard step again; a function the runtime
+replaces natively on a chain (`dSys_c::execute` in `display_settings.cpp`) has to resume by hand, as that
+one does. States hold a hash of the program's code and load only into the build that saved them.
+
+Environment variables for bring-up and tests:
+
+- `NSMBW_STATE_PROBE=<retraces>`: every thread's chain at that interval, and `[state] probe needs
+  resumable 0x...` for each function a save there would still need.
+- `NSMBW_STATE_AT="save:900,load:1500,psave:2000:name.state"`: saves and loads at those retrace counts.
+- `NSMBW_STATE_FILE=<name>`: `States/<name>` instead of `quick.state`.
+- `NSMBW_STATE_ANY_BUILD=1`: loads a state from another build (safe only when the translation is the same).
+- `NSMBW_LOG_HOTKEYS=1`: what the controller hotkeys' chords saw (`port_hotkeys.h`, `pad_combos.h`).
+
 ## Other tools
 
 - `build_function_map.py` made [`MAP.txt`](MAP.txt), the function map the translator follows.

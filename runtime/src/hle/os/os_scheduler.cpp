@@ -13,9 +13,12 @@
 #include "fiber_manager.h"
 #include "runtime_log.h"
 #include "os_internal.h"
+#include "save_state.h"
+#include "standalone_save_state.h"
 
 #include <array>
 #include <chrono>
+#include <optional>
 #include <string>
 
 namespace {
@@ -173,6 +176,8 @@ extern "C" void func_801ACDB0(CpuContext* ctx);
 // Fibers instead of blocking InvokeIndirectJump.
 // ============================================================================
 
+static void SelectThreadSwitch(CpuContext* cpu, uint32_t runningContext, bool resumeInIdle);
+
 extern "C" void SelectThread_801a9c08(CpuContext* ctx)
 {
     CpuContext* cpu = ctx ? ctx : &GetPersistentCpuContext();
@@ -258,24 +263,44 @@ extern "C" void SelectThread_801a9c08(CpuContext* ctx)
         }
     }
 
+    SelectThreadSwitch(cpu, runningContext, false);
+}
+
+// Save states: a restored thread that was in the idle loop when the state was taken continues there.
+extern "C" void SelectThread_ResumeIdle(CpuContext* cpu, uint32_t runningContext)
+{
+    SelectThreadSwitch(cpu, runningContext, true);
+}
+
+// The second half of SelectThread: idle until a thread is runnable, then switch to it. A restored
+// state enters with `resumeInIdle`, at the idle loop's condition (where save states are taken).
+static void SelectThreadSwitch(CpuContext* cpu, uint32_t runningContext, bool resumeInIdle)
+{
     // Check if there are any runnable threads
     uint32_t reschedPending = ::Memory::Read32(kSchedulerPendingFlagAddr);
-    if (reschedPending == 0) {
-        // No threads to run - enter idle loop
-        TryInvokeSwitchCallback(runningContext, 0, cpu);
-        ::Memory::Write32(kOSRunningContextAddr, 0);
-        
-        // Set current context to idle thread context
-        OS__SetCurrentContext_801a1e70(kIdleThreadContextAddr);
-        
+    if (resumeInIdle || reschedPending == 0) {
+        if (!resumeInIdle) {
+            // No threads to run - enter idle loop
+            TryInvokeSwitchCallback(runningContext, 0, cpu);
+            ::Memory::Write32(kOSRunningContextAddr, 0);
+
+            // Set current context to idle thread context
+            OS__SetCurrentContext_801a1e70(kIdleThreadContextAddr);
+        }
+
         const bool timeIdle = VI_HLE_IdleTimingEnabled();
         const auto idleStart = timeIdle ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         int idleEnder = 5;
+        bool interruptsEnabled = resumeInIdle;
         while (true) {
             // Enable interrupts and idle until something becomes runnable.
-            OS__EnableInterrupts_801a65c0();
+            if (!interruptsEnabled) OS__EnableInterrupts_801a65c0();
+            interruptsEnabled = false;
 
             while (::Memory::Read32(kSchedulerPendingFlagAddr) == 0) {
+                // Save states (standalone_save_state.cpp): a request is taken here, where no guest thread is
+                // runnable and the one that was running waits in its HLE wait. A load does not return here.
+                if (StandaloneState::Armed()) StandaloneState::AtIdle(cpu);
                 if (DetClock::Enabled()) {
                     DeterministicIdleStep(cpu);
                     continue;
@@ -550,12 +575,24 @@ extern "C" void OSSleepThread_HLE_801aa9b8(CpuContext* ctx);
 extern "C" void OSLockMutex_HLE_801a7ee4(CpuContext* ctx)
 {
     CpuContext* cpu = ctx ? ctx : &GetPersistentCpuContext();
-    const uint32_t mutexPtr = cpu->gpr[3];
+    // Save states: a thread parked here waiting for the mutex's owner continues after its sleep when restored.
+    // The record is copied first: another restored thread's resume reuses its storage.
+    bool resumedRunning = false;
+    const SaveState::YieldRecord* resumedRecord = SaveState::TakeYield(SaveState::YieldKind::Mutex, resumedRunning);
+    const std::optional<SaveState::YieldRecord> resumed =
+        resumedRecord ? std::optional<SaveState::YieldRecord>(*resumedRecord) : std::nullopt;
+    const CpuContext entry = resumed ? resumed->entry : *cpu;
+    const uint32_t mutexPtr = resumed ? resumed->extra[0] : cpu->gpr[3];
     if (mutexPtr == 0) {
         return;
     }
 
-    const int32_t irqState = OS__DisableInterrupts_801a65ac();
+    const int32_t irqState = resumed ? static_cast<int32_t>(resumed->extra[1]) : OS__DisableInterrupts_801a65ac();
+    std::optional<SaveState::YieldScope> yieldScope;
+    if (resumed) {
+        yieldScope.emplace(*resumed);
+        OS_HLE_SleepResume(cpu, resumedRunning, 0);  // the sleep ran with interrupts already off
+    }
 
     try {
         const uint32_t currentThread = ::Memory::Read32(kOSRunningContextAddr);
@@ -563,6 +600,7 @@ extern "C" void OSLockMutex_HLE_801a7ee4(CpuContext* ctx)
             OS__RestoreInterrupts_801a65d4(irqState);
             return;
         }
+        if (resumed) ::Memory::Write32(currentThread + kThreadMutexOffset, 0);  // as after the sleep below
 
         while (true) {
             const uint32_t ownerThread = ::Memory::Read32(mutexPtr + kMutexOwnerOffset);
@@ -585,6 +623,10 @@ extern "C" void OSLockMutex_HLE_801a7ee4(CpuContext* ctx)
                 static_cast<int32_t>(::Memory::Read32(currentThread + kThreadPriorityOffset));
             PromoteThreadPriority(ownerThread, priority);
 
+            if (!yieldScope) {
+                yieldScope.emplace(SaveState::YieldKind::Mutex, entry,
+                                   std::initializer_list<uint32_t>{mutexPtr, static_cast<uint32_t>(irqState)});
+            }
             cpu->gpr[3] = mutexPtr;
             OSSleepThread_HLE_801aa9b8(cpu);
             ::Memory::Write32(currentThread + kThreadMutexOffset, 0);
