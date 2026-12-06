@@ -15,6 +15,10 @@
 #include "runtime_log.h"
 #include "host_suspend.h"
 #include "guest_profiler.h"
+#include "save_state.h"
+#include "standalone_save_state.h"
+#include "netplay_ui.h"
+#include "audio_backend.h"
 
 #include <dolphin/gx/GXAurora.h>
 #include <dolphin/vi.h>
@@ -30,6 +34,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <iostream>
+#include <optional>
 #include <mutex>
 #include <thread>
 
@@ -639,6 +644,45 @@ void LogSceneChanges() {
             s_presentedXfbFrames.load(std::memory_order_relaxed));
 }
 
+// The Settings window opened from play (NetplayUi::GameHeldForMenu: F1, View + Start): the game is held here,
+// at a retrace, for as long as the window is up. No guest thread runs meanwhile; the window is drawn over the
+// game's last picture about 60 times a second and gets player 1's remote as the game's reads would give it.
+// The time held is taken off the guest's clocks, as a background pause's (HostSuspend), so the game goes on
+// where it stopped. Returns how long it held, in nanoseconds (0: it didn't).
+uint64_t HoldForMenu() {
+    static thread_local bool inside = false;
+    if (inside || !NetplayUi::GameHeldForMenu() || DetClock::Enabled()) {
+        return 0;
+    }
+    inside = true;
+    const Clock::time_point stopped = Clock::now();
+    AudioBackend::Instance().SetDevicePaused(true);  // nothing is mixed while the game is held
+    uint32_t frames = 0;
+    while (NetplayUi::GameHeldForMenu()) {
+        const Clock::time_point deadline = Clock::now() + 16666us;
+        UpdateAuroraAndProcessEvents();
+        if (!g_auroraFrameActive.load(std::memory_order_acquire) && BeginAuroraFrame()) {
+            g_auroraFrameActive.store(true, std::memory_order_release);
+        }
+        KPAD_HLE_PollMenuInput();
+        if (g_auroraFrameActive.load(std::memory_order_acquire)) {
+            aurora_present_last_display_copy();
+            settings_overlay::Draw();
+            VI_HLE_PresentFrame(/*presentedXfb=*/false, /*paceToRetrace=*/false);
+            ++frames;
+        }
+        std::this_thread::sleep_until(deadline);
+    }
+    AudioBackend::Instance().SetDevicePaused(false);
+    const uint64_t heldNs = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - stopped).count());
+    HostSuspend::AddPausedNanoseconds(heldNs);
+    RT_LOGF(RT_TAG_VI, "[menu] game held %.1f s for the Settings window (%u frames drawn)\n",
+            static_cast<double>(heldNs) / 1e9, frames);
+    inside = false;
+    return heldNs;
+}
+
 void AdvanceRetrace(CpuContext* ctx, Clock::time_point retraceStamp, bool serviceAurora) {
     // Prevent re-entry - this can happen if OSWakeupThread triggers SelectThread
     // which goes idle and calls ProcessTimerEvents again
@@ -778,6 +822,7 @@ void AdvanceRetrace(CpuContext* ctx, Clock::time_point retraceStamp, bool servic
 
     // Clear re-entry guard
     s_inAdvanceRetrace.store(false);
+    StandaloneState::OnRetraceEnd();  // save states take the next idle pass
 }
 
 bool AdvanceDueRetraces(CpuContext* ctx, int maxToProcess, bool serviceAurora)
@@ -804,8 +849,8 @@ bool AdvanceDueRetraces(CpuContext* ctx, int maxToProcess, bool serviceAurora)
     }
 
     // NSMBW: a paused app (Android in the background) blocks the game here; the retrace clock then
-    // skips the paused time instead of catching up on it.
-    if (const uint64_t pausedNs = HostSuspend::OnRetrace(); pausedNs != 0) {
+    // skips the paused time instead of catching up on it. So does the Settings window opened from play.
+    if (const uint64_t pausedNs = HostSuspend::OnRetrace() + HoldForMenu(); pausedNs != 0) {
         std::lock_guard<std::mutex> lock(g_viMutex);
         g_vi.lastRetrace += std::chrono::nanoseconds(pausedNs);
     }
@@ -1114,7 +1159,8 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
         // but free-running late frames matches the previous pacer and keeps a
         // heavy scene at e.g. 50 fps instead of hard 30.
         const uint32_t retracesElapsed = retraceCount - s_lastPacedRetraceCount;
-        paceThisFrame = retracesElapsed == 0;
+        // A pending save state request needs an idle pass (standalone_save_state.h): wait in VIWaitForRetrace.
+        paceThisFrame = retracesElapsed == 0 && !StandaloneState::RequestPending();
         s_lastPacedRetraceCount = retraceCount;
         // NSMBW: Battery Saver draws every other frame, so each picture healthily spans two retraces,
         // and its interpolated slots (if any) spread over both.
@@ -1643,17 +1689,33 @@ extern "C" void VIWaitForRetrace_HLE_801b99ec(CpuContext* ctx)
     CpuContext* cpu = ctx ? ctx : &GetPersistentCpuContext();
     
     if (Fiber::GuestFiberManager::IsInitialized()) {
-        const int32_t irqState = OS__DisableInterrupts_801a65ac();
+        bool resumedRunning = false;
+        const SaveState::YieldRecord* resumed = SaveState::TakeYield(SaveState::YieldKind::ViWaitForRetrace, resumedRunning);
+        const CpuContext entry = *cpu;
+        const int32_t irqState = resumed ? static_cast<int32_t>(resumed->extra[1]) : OS__DisableInterrupts_801a65ac();
         uint32_t retraceCount = 0;
-        {
+        if (resumed) {
+            retraceCount = resumed->extra[0];
+        } else {
             std::lock_guard<std::mutex> lock(g_viMutex);
             EnsureInitializedLocked();
             retraceCount = g_vi.retraceCount;
         }
+        // Save states: the wait every frame's main loop parks in; a restored thread continues after its sleep.
+        std::optional<SaveState::YieldScope> yieldScope;
+        if (resumed) yieldScope.emplace(*resumed);
+        else yieldScope.emplace(SaveState::YieldKind::ViWaitForRetrace, entry,
+                                std::initializer_list<uint32_t>{retraceCount, static_cast<uint32_t>(irqState)});
+        bool continuing = resumed != nullptr;
 
         do {
             cpu->gpr[3] = kViRetraceQueueAddr;
-            OSSleepThread_HLE_801aa9b8(cpu);
+            if (continuing) {
+                OS_HLE_SleepResume(cpu, resumedRunning, 0);  // the sleep ran with interrupts already off
+                continuing = false;
+            } else {
+                OSSleepThread_HLE_801aa9b8(cpu);
+            }
 
             {
                 std::lock_guard<std::mutex> lock(g_viMutex);
@@ -1684,3 +1746,19 @@ extern "C" void VIWaitForRetrace_HLE_801b99ec(CpuContext* ctx)
     ViSetR3(cpu, 0);
 }
 PPC_NATIVE_OVERRIDE_VOID(801BCCF0, VIWaitForRetrace_HLE_801b99ec, (CpuContext* ctx), (ctx));
+
+// Save states: VI's registers, pending configuration and retrace count.
+void VI_HLE_SaveState(SaveState::Writer& out) {
+    std::lock_guard<std::mutex> lock(g_viMutex);
+    out.Pod(g_vi);
+}
+
+void VI_HLE_LoadState(SaveState::Reader& in) {
+    std::lock_guard<std::mutex> lock(g_viMutex);
+    const auto lockedInterval = g_vi.lockedInterval;  // the display's (V-Sync), not the saving session's
+    in.Pod(g_vi);
+    g_vi.lockedInterval = lockedInterval;
+    // Real-time pacing restarts from now: the saved time point belongs to the session that wrote the state.
+    g_vi.lastRetrace = Clock::now();
+    s_lastPacedRetraceCount = g_vi.retraceCount;
+}

@@ -9,6 +9,7 @@
 #include "timebase_contract.h"
 
 #include <array>
+#include <atomic>
 #include <bitset>
 #include <chrono>
 #include <cmath>
@@ -45,16 +46,22 @@ std::array<uint32_t, 2048> g_sprShadow{};
 uint32_t g_reservationAddr = 0;
 bool g_hasReservation = false;
 const auto g_timeBaseStart = std::chrono::steady_clock::now();
+// Save states: added to the host clock's ticks, so a loaded state's time base goes on from its saved value.
+std::atomic<int64_t> g_timeBaseOffset{0};
 
-uint64_t GetTimeBase() {
-    if (DetClock::Enabled()) {
-        return DetClock::Now();
-    }
+uint64_t HostTimeBase() {
     const auto elapsed = std::chrono::steady_clock::now() - g_timeBaseStart;
     const auto nanoseconds =
         std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
     // NSMBW: time spent paused in the background never happened, as far as the game is concerned.
     return TimeBaseContract::NanosecondsToTicks(static_cast<uint64_t>(nanoseconds) - HostSuspend::PausedNanoseconds());
+}
+
+uint64_t GetTimeBase() {
+    if (DetClock::Enabled()) {
+        return DetClock::Now();
+    }
+    return HostTimeBase() + static_cast<uint64_t>(g_timeBaseOffset.load(std::memory_order_relaxed));
 }
 
 constexpr uint32_t kFpscrFx = 1u << 31;
@@ -940,4 +947,14 @@ extern "C" double PPC_PsNabs(double value)
 extern "C" double PPC_PsMr(double value)
 {
     return value;
+}
+
+// Save states (standalone_save_state.cpp): the guest's time base as it reads it, and setting it to a saved
+// value, from which it goes on counting.
+uint64_t PPC_ReadGuestTimeBase() { return GetTimeBase(); }
+
+void PPC_SetGuestTimeBase(uint64_t value)
+{
+    if (DetClock::Enabled()) return;  // lockstep play never loads a state
+    g_timeBaseOffset.store(static_cast<int64_t>(value - HostTimeBase()), std::memory_order_relaxed);
 }

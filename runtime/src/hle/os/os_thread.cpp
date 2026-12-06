@@ -11,6 +11,9 @@
 #include "fiber_manager.h"
 #include "runtime_log.h"
 #include "os_internal.h"
+#include "save_state.h"
+
+#include <optional>
 
 namespace OsHleInternal {
 void RemoveThreadFromList(uint32_t threadPtr)
@@ -557,6 +560,18 @@ PPC_NATIVE_OVERRIDE_VOID(801B57C0, OSDetachThread_HLE_801aa4ec, (CpuContext* ctx
 extern "C" void OSSuspendThread_HLE_801aa6a8(CpuContext* ctx)
 {
     CpuContext* cpu = ctx ? ctx : &GetPersistentCpuContext();
+    // Save states: a thread that suspended itself continues after its reschedule when restored (the record is
+    // copied first: another restored thread's resume reuses its storage).
+    bool resumedRunning = false;
+    if (const SaveState::YieldRecord* resumedRecord = SaveState::TakeYield(SaveState::YieldKind::Suspend, resumedRunning)) {
+        const SaveState::YieldRecord resumed = *resumedRecord;
+        SaveState::YieldScope scope(resumed);
+        OS_HLE_SleepResume(cpu, resumedRunning, 0);
+        cpu->gpr[3] = resumed.extra[0];
+        OS__RestoreInterrupts_801a65d4(static_cast<int32_t>(resumed.extra[1]));
+        return;
+    }
+    const CpuContext entry = *cpu;
     const uint32_t threadPtr = cpu->gpr[3];
     if (threadPtr == 0) {
         cpu->gpr[3] = 0;
@@ -595,6 +610,13 @@ extern "C" void OSSuspendThread_HLE_801aa6a8(CpuContext* ctx)
             }
 
             if (::Memory::Read32(kSchedulerReschedCounterAddr) != 0) {
+                // Save states: only a thread that suspends itself waits here.
+                std::optional<SaveState::YieldScope> yieldScope;
+                if (threadPtr == ::Memory::Read32(kOSRunningContextAddr)) {
+                    yieldScope.emplace(SaveState::YieldKind::Suspend, entry,
+                                       std::initializer_list<uint32_t>{static_cast<uint32_t>(suspendCount),
+                                                                       static_cast<uint32_t>(irqState)});
+                }
                 cpu->gpr[3] = 0;
                 SelectThread_801a9c08(cpu);
             }

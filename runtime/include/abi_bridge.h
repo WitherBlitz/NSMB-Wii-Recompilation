@@ -1,5 +1,6 @@
 #pragma once
 #include "memory.h"
+#include "save_state_resume.h"
 #include "ppc_runtime.h"
 #include "system_bridge.h"
 #include "game_graphics_options.h"

@@ -1,3 +1,4 @@
+#include "save_state.h"
 #include "fiber_manager.h"
 #include "memory.h"
 #include "abi_bridge.h"
@@ -21,6 +22,7 @@ std::mutex GuestFiberManager::s_mutex;
 std::unordered_map<uint32_t, GuestFiber> GuestFiberManager::s_fibers;
 std::vector<void*> GuestFiberManager::s_fibersPendingDelete;
 void* GuestFiberManager::s_schedulerFiber = nullptr;
+bool GuestFiberManager::s_schedulerFiberRebuilt = false;
 uint32_t GuestFiberManager::s_currentGuestThread = 0;
 bool GuestFiberManager::s_initialized = false;
 thread_local CpuContext* GuestFiberManager::s_cpuContext = nullptr;
@@ -210,10 +212,12 @@ void GuestFiberManager::Shutdown() {
     }
     s_fibers.clear();
 
-    if (s_schedulerFiber) {
+    // After a save-state load the scheduler fiber is a rebuilt context, not the process thread's own.
+    if (s_schedulerFiber && !s_schedulerFiberRebuilt) {
         HostContext::ShutdownScheduler(s_schedulerFiber);
-        s_schedulerFiber = nullptr;
     }
+    s_schedulerFiber = nullptr;
+    s_schedulerFiberRebuilt = false;
 
     s_initialized = false;
 }
@@ -469,6 +473,14 @@ bool GuestFiberManager::HasFiber(uint32_t guestThreadAddr) {
     return s_fibers.count(guestThreadAddr) > 0;
 }
 
+bool GuestFiberManager::ForEachFiber(
+    void (*visit)(uint32_t guestThreadAddr, const GuestFiber& fiber, bool current, void* user), void* user) {
+    std::unique_lock<std::mutex> lock(s_mutex, std::try_to_lock);
+    if (!lock.owns_lock()) return false;
+    for (const auto& [thread, fiber] : s_fibers) visit(thread, fiber, thread == s_currentGuestThread, user);
+    return true;
+}
+
 void GuestFiberManager::DumpGuestThreads(std::ostream& os) {
     std::unique_lock<std::mutex> lock(s_mutex, std::try_to_lock);
     if (!lock.owns_lock()) {
@@ -529,6 +541,7 @@ bool GuestFiberManager::RegisterMainThreadAsFiber(uint32_t guestThreadAddr, CpuC
     gf.state = ThreadState::RUNNING;
     gf.terminated = false;
     gf.isSchedulerFiber = true;  // This is special - it's both scheduler AND main thread
+    gf.started = true;
     
     // Copy current CPU context
     if (cpu) {
@@ -584,6 +597,7 @@ void GuestFiberManager::FiberProc(void* param)
         fiber = &it->second;
         entryPoint = fiber->entryPoint;
         entryArg = fiber->entryArg;
+        fiber->started = true;
     }
     
     // Get the CPU context
@@ -660,6 +674,13 @@ void GuestFiberManager::FiberProc(void* param)
                   << " not found in registry!" << std::dec << std::endl;
     }
     
+    FinishGuestThread(guestThreadAddr);
+    // Return to scheduler
+    HostContext::Switch(s_schedulerFiber);
+}
+
+void GuestFiberManager::FinishGuestThread(uint32_t guestThreadAddr)
+{
     // Thread entry functions normally return into OSExitThread on hardware.
     // Our host fiber call boundary observes the return directly, so complete the
     // guest OSThread lifecycle here before handing control back to the scheduler.
@@ -697,8 +718,104 @@ void GuestFiberManager::FiberProc(void* param)
         s_currentGuestThread = 0;
     }
     
-    // Return to scheduler
+}
+
+// Save states: a restored thread's fiber. It first runs when another thread switches to it (or, for
+// the thread that was idling, when the load hands control back); it rebuilds the thread's native
+// stack through its chain's resume entries down to the HLE wait, which continues after its sleep.
+void GuestFiberManager::ResumeProc(void* param)
+{
+    const uint32_t guestThreadAddr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(param));
+    CpuContext* cpu = s_cpuContext ? s_cpuContext : &GetPersistentCpuContext();
+    CpuContextScope scope(cpu);
+    const uint32_t root = SaveState::BeginResume(guestThreadAddr);
+    InvokeIndirectCpu(root, cpu);
+    FinishGuestThread(guestThreadAddr);
     HostContext::Switch(s_schedulerFiber);
+}
+
+void GuestFiberManager::CompleteSwitchIn(uint32_t guestThreadAddr, CpuContext* cpu)
+{
+    // As SwitchToThread after its HostContext::Switch, with this thread as the one that switched out.
+    std::lock_guard<std::mutex> lock(s_mutex);
+    uint32_t runningContext = 0, currentContext = 0;
+    Memory::TryRead32(kOSRunningContextAddr, runningContext);
+    Memory::TryRead32(kOSCurrentContextAddr, currentContext);
+    auto it = s_fibers.find(guestThreadAddr);
+    if (it == s_fibers.end()) return;
+    if (runningContext == guestThreadAddr && currentContext == guestThreadAddr) {
+        if (cpu) {
+            *cpu = it->second.cpuContext;
+            MkwApplyHostNiMode(cpu->fpscr);
+        }
+        it->second.state = ThreadState::RUNNING;
+        s_currentGuestThread = guestThreadAddr;
+    } else {
+        if (cpu) {
+            *cpu = it->second.cpuContext;
+            MkwApplyHostNiMode(cpu->fpscr);
+        }
+        s_currentGuestThread = 0;
+    }
+}
+
+bool GuestFiberManager::RebuildForRestore(const std::vector<FiberRecord>& table, void* boot, void (*bootRoot)(void*),
+                                          uint32_t runningThread, void** newBoot, void** newRunning)
+{
+    std::lock_guard<std::mutex> lock(s_mutex);
+    *newBoot = *newRunning = nullptr;
+    // Drop every live host context (the boot context belongs to the load, which leaves it), then recreate the saved table's.
+    for (auto& [thread, fiber] : s_fibers) {
+        if (fiber.fiber && fiber.fiber != boot) HostContext::Destroy(fiber.fiber);
+    }
+    s_fibers.clear();
+    for (const FiberRecord& record : table) {
+        GuestFiber fiber;
+        fiber.entryPoint = record.entryPoint;
+        fiber.entryArg = record.entryArg;
+        fiber.cpuContext = record.cpuContext;
+        fiber.state = record.state;
+        fiber.isSchedulerFiber = record.isSchedulerFiber;
+        fiber.terminated = record.terminated;
+        fiber.started = record.started;
+        if (!record.terminated) {
+            constexpr size_t kHostStackSize = 1024 * 1024;
+            void* argument = reinterpret_cast<void*>(static_cast<uintptr_t>(record.thread));
+            fiber.fiber = record.isSchedulerFiber
+                              ? HostContext::Create(4 * 1024 * 1024, bootRoot, nullptr)
+                              : HostContext::Create(kHostStackSize, record.started ? ResumeProc : FiberProc, argument);
+            if (!fiber.fiber) return false;
+            if (record.isSchedulerFiber) {
+                *newBoot = fiber.fiber;
+                s_schedulerFiber = fiber.fiber;
+                s_schedulerFiberRebuilt = true;
+            }
+            if (record.thread == runningThread) *newRunning = fiber.fiber;
+        }
+        s_fibers.emplace(record.thread, std::move(fiber));
+    }
+    s_currentGuestThread = runningThread;
+    return *newBoot != nullptr && *newRunning != nullptr;
+}
+
+void GuestFiberManager::ExportTable(std::vector<FiberRecord>& table, uint32_t& currentThread)
+{
+    std::lock_guard<std::mutex> lock(s_mutex);
+    table.clear();
+    for (const auto& [thread, fiber] : s_fibers) {
+        FiberRecord record;
+        record.thread = thread;
+        record.entryPoint = fiber.entryPoint;
+        record.entryArg = fiber.entryArg;
+        record.cpuContext = fiber.cpuContext;
+        record.state = fiber.state;
+        record.isSchedulerFiber = fiber.isSchedulerFiber;
+        record.terminated = fiber.terminated;
+        record.started = fiber.started;
+        table.push_back(record);
+    }
+    std::sort(table.begin(), table.end(), [](const FiberRecord& a, const FiberRecord& b) { return a.thread < b.thread; });
+    currentThread = s_currentGuestThread;
 }
 
 } // namespace Fiber

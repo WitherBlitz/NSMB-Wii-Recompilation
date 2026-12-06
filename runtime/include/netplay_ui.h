@@ -46,6 +46,16 @@ bool HandleSdlEvent(const SDL_Event& event);
 // Android: the address the app's Direct Connection dialog got (empty: cancelled).
 void DirectAddressEntered(const std::string& address);
 
+// The Settings window from play (port_hotkeys.h: F1, View + Start): opens it over whatever the game shows,
+// with the game held (vi.cpp: nothing runs, the picture stays), or closes it when it is up. Not in LAN play,
+// and not over the port's other menus (LAN, rooms, messages).
+void ToggleSettingsFromPlay();
+// True while the Settings window opened from play is up: vi.cpp keeps the game held and presents the window
+// over the last picture, feeding it player 1's remote (FilterGameInput) as the game's own reads would.
+bool GameHeldForMenu();
+// True while any of these menus is up (the Settings window included).
+bool MenuUp();
+
 // The settings window changed the render scale, the aspect or the FPS counter since the last call:
 // the Android app copies them into its own settings, which it writes to Config.toml at every start.
 // touchControls and renderer are -1 when unchanged; renderer is an index into the Video tab's list

@@ -2645,3 +2645,19 @@ wgpu::SamplerDescriptor aurora::gfx::TextureBind::get_descriptor() const noexcep
   };
 } // namespace aurora::gx
 
+
+namespace aurora::gx {
+// Save states: a loaded state rewrote guest memory wholesale, behind the texture caches' backs
+// (aurora_invalidate_textures). The next frame's start drops every resolved texture, as switching texture
+// replacement does, and each is looked up again from guest memory the next time it is drawn.
+static std::atomic<bool> g_texturesResetRequested{false};
+void apply_pending_texture_reset() noexcept {
+  if (g_texturesResetRequested.exchange(false, std::memory_order_acq_rel)) {
+    reset_static_texture_caches();
+  }
+}
+} // namespace aurora::gx
+
+extern "C" void aurora_invalidate_textures() {
+  aurora::gx::g_texturesResetRequested.store(true, std::memory_order_release);
+}

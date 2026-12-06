@@ -129,6 +129,54 @@ void NoCombinationsNoEffect() {
     CHECK(!e.Silenced(kX) && !e.Silenced(kZ));
 }
 
+// Rule 6: a hotkey's chord with a leader (Shift + X here, Shift first), the leader waiting 300 ms.
+constexpr int kHotkey = 16;
+ComboEngine::Engine MakeLed() {
+    ComboEngine::Engine engine;
+    ComboEngine::Setup setup;
+    ComboEngine::Combo combo{kHotkey, {kShift, kX}};
+    combo.leader = kShift;
+    setup.combos = {combo};
+    setup.singles = {kX, kZ, kDown, kShift};
+    setup.conditions = {kDown};
+    setup.leaderWaitNs = 300 * kMs;
+    engine.Configure(setup);
+    return engine;
+}
+
+void LeaderWaitsLonger() {
+    // The leader held, the other 200 ms later (past the usual 50 ms): the chord, and neither plays alone.
+    auto e = MakeLed();
+    CHECK(e.Step({kShift}, 0) == 0);
+    CHECK(e.Silenced(kShift));
+    CHECK(e.Step({kShift}, 200 * kMs) == 0);
+    CHECK(e.Silenced(kShift));
+    CHECK(e.Step({kShift, kX}, 200 * kMs) == Bit(kHotkey));
+    CHECK(e.Silenced(kShift) && e.Silenced(kX));
+    // Past the leader's wait with nothing else: its own binding starts.
+    auto f = MakeLed();
+    CHECK(f.Step({kShift}, 0) == 0);
+    CHECK(f.Step({kShift}, 301 * kMs) == 0);
+    CHECK(!f.Silenced(kShift));
+    CHECK(f.Step({kShift, kX}, 400 * kMs) == 0);  // too late: no chord, X plays
+    CHECK(!f.Silenced(kX));
+}
+
+void OtherMembersNeverWait() {
+    // X alone, the leader not held: X plays at once, no 50 ms wait.
+    auto e = MakeLed();
+    CHECK(e.Step({kX}, 0) == 0);
+    CHECK(!e.Silenced(kX));
+    // Then the leader: not the chord (X was first), and the leader doesn't wait either.
+    CHECK(e.Step({kX, kShift}, 20 * kMs) == 0);
+    CHECK(!e.Silenced(kShift) && !e.Silenced(kX));
+    // A quick tap of the leader alone still counts once.
+    auto f = MakeLed();
+    CHECK(f.Step({kShift}, 0) == 0);
+    CHECK(f.Step({}, 100 * kMs) == 0);
+    CHECK(f.Tapped(kShift));
+}
+
 }  // namespace
 
 int main() {
@@ -140,6 +188,8 @@ int main() {
     Deterministic();
     QuickTapStillCounts();
     NoCombinationsNoEffect();
+    LeaderWaitsLonger();
+    OtherMembersNeverWait();
     if (g_failures == 0) std::printf("combo_engine_tests: all passed\n");
     return g_failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

@@ -418,76 +418,103 @@ bool UndrawnFrame(uint32_t r13, bool dvdErr) {
 }
 
 void SysExecute_800e4e40(CpuContext* ctx) {
-    const uint32_t r13 = ctx->gpr[13];
-    const auto instance = [r13](uint32_t sda) { return Memory::Read32(r13 - sda); };
-    const auto counterAdd = [r13](uint32_t sda) { Memory::Write32(r13 - sda, Memory::Read32(r13 - sda) + 1); };
+    // Save states (save_state.h): like a translated function on projects/nsmbw/resumable_functions.inc, a
+    // restored thread whose chain runs through here re-enters at the call it was waiting in (resumeAt, that
+    // call's return address; in practice dSys_c::beginFrame, where every frame waits for the retrace). The
+    // calls before it are skipped; the frame (r1, the caller's LR) is taken back once that call returns, from
+    // the guest stack the state restored; the flags read before the first call are read from restored memory.
+    uint32_t resumeAt = SaveStateResume::Active() ? SaveStateResume::Enter(0x800E4E40u) : 0;
+    const auto due = [&](uint32_t ret) { return resumeAt == 0 || resumeAt == ret; };
+    const auto within = [&](uint32_t first, uint32_t last) { return resumeAt >= first && resumeAt <= last; };
+    uint32_t r13 = ctx->gpr[13];
+    const auto instance = [&r13](uint32_t sda) { return Memory::Read32(r13 - sda); };
+    const auto counterAdd = [&r13](uint32_t sda) { Memory::Write32(r13 - sda, Memory::Read32(r13 - sda) + 1); };
     // Its 16-byte frame, the caller's LR where the game saves it.
-    const uint32_t sp = ctx->gpr[1];
-    const uint32_t lr = ctx->lr;
-    Memory::Write32(sp - 16, sp);
-    Memory::Write32(sp + 4, lr);
-    ctx->gpr[1] = sp - 16;
+    uint32_t sp = ctx->gpr[1];
+    uint32_t lr = ctx->lr;
+    if (resumeAt == 0) {
+        Memory::Write32(sp - 16, sp);
+        Memory::Write32(sp + 4, lr);
+        ctx->gpr[1] = sp - 16;
+    }
+    // A bl at `ret`, unless a resume is still skipping to its call; the resumed call rebuilds the frame.
+#define SYS_CALL(target, ret)                         \
+    do {                                              \
+        if (due(ret)) {                               \
+            const bool resumed = resumeAt != 0;       \
+            Call<target>(ctx, ret);                   \
+            if (resumed) {                            \
+                resumeAt = 0;                         \
+                r13 = ctx->gpr[13];                   \
+                sp = ctx->gpr[1] + 16;                \
+                lr = Memory::Read32(sp + 4);          \
+            }                                         \
+        }                                             \
+    } while (false)
 
     const bool dvdErr = Memory::Read8(instance(kSdaDvdErr) + kDvdErrOccurred) != 0;
     bool inHbm = Memory::Read32(instance(kSdaHbm) + kHbmState) == kHbmOpen;
-    Call<0x800E46E0u>(ctx, 0x800E4E78u);  // dSys_c::beginFrame
-    Call<0x80164D50u>(ctx, 0x800E4E7Cu);  // m3d::calcMaterial
-    Call<0x800D0610u>(ctx, 0x800E4E80u);  // dPad::beginPad_BR
-    Call<0x80164EC0u>(ctx, 0x800E4E84u);  // m3d::reset
-    const bool undrawn = UndrawnFrame(r13, dvdErr);
-    Call<0x800E4660u>(ctx, 0x800E4E88u);  // dSys_c::beginRender
-    if (!inHbm && !dvdErr && !undrawn) {
-        ctx->gpr[3] = instance(kSdaGraph);
-        Call<0x800B64E0u>(ctx, 0x800E4EA0u);  // dGraph_c::painter
-        Call<0x800B0B20u>(ctx, 0x800E4EA4u);  // dFader_c::draw
+    SYS_CALL(0x800E46E0u, 0x800E4E78u);  // dSys_c::beginFrame
+    SYS_CALL(0x80164D50u, 0x800E4E7Cu);  // m3d::calcMaterial
+    SYS_CALL(0x800D0610u, 0x800E4E80u);  // dPad::beginPad_BR
+    SYS_CALL(0x80164EC0u, 0x800E4E84u);  // m3d::reset
+    const bool undrawn = resumeAt == 0 && UndrawnFrame(r13, dvdErr);
+    SYS_CALL(0x800E4660u, 0x800E4E88u);  // dSys_c::beginRender
+    if (resumeAt != 0 ? within(0x800E4EA0u, 0x800E4EA4u) : (!inHbm && !dvdErr && !undrawn)) {
+        if (resumeAt == 0) ctx->gpr[3] = instance(kSdaGraph);
+        SYS_CALL(0x800B64E0u, 0x800E4EA0u);  // dGraph_c::painter
+        SYS_CALL(0x800B0B20u, 0x800E4EA4u);  // dFader_c::draw
     }
-    ctx->gpr[3] = instance(kSdaHbm);
-    Call<0x80109730u>(ctx, 0x800E4EACu);  // dHbm::Manage_c::DrawMenu
-    ctx->gpr[3] = instance(kSdaReset);
-    Call<0x80108130u>(ctx, 0x800E4EB4u);  // dReset::Manage_c::Draw
-    ctx->gpr[3] = instance(kSdaDvdErr);
-    Call<0x80107460u>(ctx, 0x800E4EBCu);  // dDvdErr_c::draw
-    ctx->gpr[3] = instance(kSdaHbm);
-    Call<0x801097F0u>(ctx, 0x800E4EC4u);  // dHbm::Manage_c::DrawIcon
-    Call<0x800E4680u>(ctx, 0x800E4EC8u);  // dSys_c::endRender
+    if (resumeAt == 0) ctx->gpr[3] = instance(kSdaHbm);
+    SYS_CALL(0x80109730u, 0x800E4EACu);  // dHbm::Manage_c::DrawMenu
+    if (resumeAt == 0) ctx->gpr[3] = instance(kSdaReset);
+    SYS_CALL(0x80108130u, 0x800E4EB4u);  // dReset::Manage_c::Draw
+    if (resumeAt == 0) ctx->gpr[3] = instance(kSdaDvdErr);
+    SYS_CALL(0x80107460u, 0x800E4EBCu);  // dDvdErr_c::draw
+    if (resumeAt == 0) ctx->gpr[3] = instance(kSdaHbm);
+    SYS_CALL(0x801097F0u, 0x800E4EC4u);  // dHbm::Manage_c::DrawIcon
+    SYS_CALL(0x800E4680u, 0x800E4EC8u);  // dSys_c::endRender
     if (undrawn) {
         settings_overlay::MarkUndrawnFrame();
     }
-    if (!inHbm) {
-        Call<0x80163170u>(ctx, 0x800E4ED4u);  // m2d::reset
-        Call<0x80164E70u>(ctx, 0x800E4ED8u);  // m3d::clear
+    if (resumeAt != 0 ? within(0x800E4ED4u, 0x800E4ED8u) : !inHbm) {
+        SYS_CALL(0x80163170u, 0x800E4ED4u);  // m2d::reset
+        SYS_CALL(0x80164E70u, 0x800E4ED8u);  // m3d::clear
     }
-    ctx->gpr[3] = instance(kSdaDvdErr);
-    Call<0x801076B0u>(ctx, 0x800E4EE0u);  // dDvdErr_c::execute
+    if (resumeAt == 0) ctx->gpr[3] = instance(kSdaDvdErr);
+    SYS_CALL(0x801076B0u, 0x800E4EE0u);  // dDvdErr_c::execute
     const bool dvdErrNew = Memory::Read8(instance(kSdaDvdErr) + kDvdErrOccurred) != 0;
-    if (dvdErrNew && !dvdErr) {
-        ctx->gpr[3] = 1;
-        Call<0x801BE2F0u>(ctx, 0x800E4F04u);  // VIEnableDimming(TRUE)
+    if (resumeAt != 0 ? within(0x800E4F04u, 0x800E4F04u) : (dvdErrNew && !dvdErr)) {
+        if (resumeAt == 0) ctx->gpr[3] = 1;
+        SYS_CALL(0x801BE2F0u, 0x800E4F04u);  // VIEnableDimming(TRUE)
     }
-    ctx->gpr[3] = instance(kSdaHbm);
-    Call<0x80109660u>(ctx, 0x800E4F0Cu);  // dHbm::Manage_c::Calculate
-    ctx->gpr[3] = instance(kSdaReset);
-    Call<0x801080F0u>(ctx, 0x800E4F14u);  // dReset::Manage_c::Calculate
+    if (resumeAt == 0) ctx->gpr[3] = instance(kSdaHbm);
+    SYS_CALL(0x80109660u, 0x800E4F0Cu);  // dHbm::Manage_c::Calculate
+    if (resumeAt == 0) ctx->gpr[3] = instance(kSdaReset);
+    SYS_CALL(0x801080F0u, 0x800E4F14u);  // dReset::Manage_c::Calculate
     inHbm = Memory::Read32(instance(kSdaHbm) + kHbmState) == kHbmOpen;
-    Call<0x800DC480u>(ctx, 0x800E4F2Cu);  // dRemoconMng_c::execute
-    Call<0x80102140u>(ctx, 0x800E4F30u);  // dScStage_c::play
-    ctx->gpr[3] = instance(kSdaGameKey);
-    Call<0x800B5AB0u>(ctx, 0x800E4F38u);  // dGameKey_c::read
-    Call<0x8006A130u>(ctx, 0x800E4F3Cu);  // dAudio::updateBgmInfo
-    if (!inHbm && !dvdErrNew) {
-        ctx->gpr[3] = r13 - kSdaDylinkPhase;
-        ctx->gpr[4] = 0;
-        Call<0x8015F620u>(ctx, 0x800E4F58u);  // sPhase_c::callMethod(nullptr)
-        if (ctx->gpr[3] == kPhaseDone) {
-            Call<0x800E1DE0u>(ctx, 0x800E4F64u);  // dScene_c::createNextScene
-            Call<0x80162E10u>(ctx, 0x800E4F68u);  // fManager_c::mainLoop
+    SYS_CALL(0x800DC480u, 0x800E4F2Cu);  // dRemoconMng_c::execute
+    SYS_CALL(0x80102140u, 0x800E4F30u);  // dScStage_c::play
+    if (resumeAt == 0) ctx->gpr[3] = instance(kSdaGameKey);
+    SYS_CALL(0x800B5AB0u, 0x800E4F38u);  // dGameKey_c::read
+    SYS_CALL(0x8006A130u, 0x800E4F3Cu);  // dAudio::updateBgmInfo
+    if (resumeAt != 0 ? within(0x800E4F58u, 0x800E4F78u) : (!inHbm && !dvdErrNew)) {
+        if (resumeAt == 0) {
+            ctx->gpr[3] = r13 - kSdaDylinkPhase;
+            ctx->gpr[4] = 0;
+        }
+        SYS_CALL(0x8015F620u, 0x800E4F58u);  // sPhase_c::callMethod(nullptr)
+        if (resumeAt != 0 ? within(0x800E4F64u, 0x800E4F68u) : ctx->gpr[3] == kPhaseDone) {
+            SYS_CALL(0x800E1DE0u, 0x800E4F64u);  // dScene_c::createNextScene
+            SYS_CALL(0x80162E10u, 0x800E4F68u);  // fManager_c::mainLoop
             counterAdd(kSdaExeFrame);
         }
-        Call<0x800B0B00u>(ctx, 0x800E4F78u);  // dFader_c::calc
+        SYS_CALL(0x800B0B00u, 0x800E4F78u);  // dFader_c::calc
     }
-    Call<0x800E4820u>(ctx, 0x800E4F7Cu);  // dSys_c::calcAudio
-    Call<0x800D08A0u>(ctx, 0x800E4F80u);  // dPad::endPad_BR
-    Call<0x800E4740u>(ctx, 0x800E4F84u);  // dSys_c::endFrame
+    SYS_CALL(0x800E4820u, 0x800E4F7Cu);  // dSys_c::calcAudio
+    SYS_CALL(0x800D08A0u, 0x800E4F80u);  // dPad::endPad_BR
+    SYS_CALL(0x800E4740u, 0x800E4F84u);  // dSys_c::endFrame
+#undef SYS_CALL
     counterAdd(kSdaGameFrame);
 
     ctx->gpr[1] = sp;

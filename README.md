@@ -214,8 +214,12 @@ Everything the port does, grouped. Items marked *untested* or *experimental* are
   a 4:3 picture it fits inside the picture.
 - **Opens from** the gear on the file select, **Settings** in the world map's **+** menu and in a
   level's pause menu (built from the game's own disc art, with its animations).
+- **Opens anywhere, too:** **F1** on the keyboard or **View + Start** on a controller (View held first)
+  brings it up over whatever is on screen, in a course, on the world map or in a menu. The game stands
+  still while it is up, sound included, and goes on where it stopped when it closes (the same keys or
+  buttons, or Back). Not in LAN play, where every device runs the same frames.
 - **Tabs:** Display, Graphics, Audio, Keybinds (Controller with a controller, Controls on touch),
-  Gameplay, Language and Mods.
+  Gameplay, States, Language and Mods.
 - **Audio:** Master, Music, Sound Effects and Menu Sounds sliders. Drag them, or move them 5% at a time.
   Each device in a LAN game sets its own.
 - A one-line explanation under every option.
@@ -256,6 +260,21 @@ Everything the port does, grouped. Items marked *untested* or *experimental* are
     [`BUILDING.md`](projects/nsmbw/BUILDING.md#italian-language-pack-layouts).
   - **Android:** the start menu's language button imports a language pack.
 - Android's start screen has its own **Language** button, the same setting as the game's.
+
+### ⏸️ Save states
+
+- **Save a state, load it back:** the whole game as it is at that moment, in a course, on the world map
+  or anywhere else, in one slot. Loading it puts everything back: where you were, your lives, the time,
+  the enemies.
+- **Keys and buttons:** **F5** saves and **F9** loads; on a controller, **View + RB** saves and **View +
+  LB** loads (View held first). Or **Settings > States**, whose **Load State** asks first.
+- **Your own keys and buttons:** in **Settings > States**, pick a hotkey's keys or buttons and hold
+  them together for 5 seconds. Keys the game plays with can't be used; Escape keeps the old ones,
+  Backspace leaves none, and **Defaults** puts F1 / F5 / F9 and View + Start / RB / LB back.
+- **A message at the top** says when a state was saved or loaded, or why not.
+- **Where:** `States\quick.state` in the data folder (below), per game like the saves. A state loads
+  only into the version of the game that saved it.
+- **Not in LAN play**, where every device runs the same frames.
 
 ### 💾 Saves and updates
 
@@ -454,13 +473,17 @@ and the layout editor for the buttons. A controller works too.
 | Right mouse button | Down (crouch) |
 | Enter or Esc | + (pause, the world map's menu) |
 | Minus or Tab | - |
-| F9 | Pair Wii Remotes (Bluetooth passthrough only) |
+| F1 | Settings, over the game (it waits meanwhile) |
+| F5 / F9 | Save state / load state |
 | F10 | Settings bar |
 | F11 | Fullscreen on / off |
 
 Every key can be changed in the Settings window's **Keybinds** tab, mouse buttons and combinations
 included. A game controller works as a sideways Wii Remote too: with one connected, the tab becomes
-**Controller**, and F10's controller setup offers the same and more.
+**Controller**, and F10's controller setup offers the same and more. On a controller, **View + Start**
+opens Settings, **View + RB** saves a state and **View + LB** loads it (View held first). F1, F5, F9 and
+those buttons are set in the **States** tab. With Bluetooth passthrough on, F9 pairs Wii Remotes only
+when Load State has another key.
 
 ## LAN and Tailscale multiplayer
 

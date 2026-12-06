@@ -37,5 +37,7 @@ void OnGameThread();
 
 // Total time the game has spent paused: subtracted from the guest's time base.
 uint64_t PausedNanoseconds();
+// Time the game was held by something else (the Settings window opened from play, vi.cpp): skipped as well.
+void AddPausedNanoseconds(uint64_t ns);
 
 } // namespace HostSuspend

@@ -161,6 +161,9 @@ void aurora_shutdown();
 const AuroraEvent* aurora_update();
 bool aurora_begin_frame();
 void aurora_end_frame();
+// The frame being drawn presents the game's last display copy (GXCopyDisp) again: a picture for frames the
+// game doesn't draw itself (NSMBW: its Settings window over the held game). Call between begin and end frame.
+void aurora_present_last_display_copy();
 typedef void (*AuroraFrameWorkerWaitCallback)();
 // Called from the producer thread at bounded intervals while Aurora waits for
 // the asynchronous frame worker. The callback must not enter Aurora.

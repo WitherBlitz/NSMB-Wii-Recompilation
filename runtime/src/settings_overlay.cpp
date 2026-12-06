@@ -1,6 +1,7 @@
 #include "netplay/game_layout.h"
 #include "netplay_lobby.h"
 #include "netplay_ui.h"
+#include "port_hotkeys.h"
 #include "settings_overlay.h"
 #include "runtime_product.h"
 #include "audio_backend.h"
@@ -1906,7 +1907,8 @@ void HandleEvents(const AuroraEvent* events) noexcept {
         // Bluetooth passthrough: F9 is the console's red sync button (press: pair remotes; hold for
         // 10 seconds: forget them all). Does nothing while passthrough is off.
         if (!g_rebind.active && (ev->sdl.type == SDL_EVENT_KEY_DOWN || ev->sdl.type == SDL_EVENT_KEY_UP) &&
-            ev->sdl.key.scancode == SDL_SCANCODE_F9 && !ev->sdl.key.repeat) {
+            ev->sdl.key.scancode == SDL_SCANCODE_F9 && !ev->sdl.key.repeat &&
+            !PortHotkeys::KeyIsHotkey(SDL_SCANCODE_F9)) {  // F9 loads a state by default (port_hotkeys.h)
             BtPassthrough::SetSyncButtonDown(ev->sdl.type == SDL_EVENT_KEY_DOWN);
         }
         if (!g_rebind.active && g_muteHotkey != PAD_KEY_INVALID &&
@@ -2034,7 +2036,9 @@ constexpr uint32_t kStartSystemSe = 0x80195380u;        // startSystemSe__11SndA
 } // namespace
 
 void PlayGameSound(uint32_t id) noexcept {
-    if (DetClock::Enabled() || id == 0) {
+    // Not while the game is held for the Settings window (vi.cpp): the game plays nothing then, and the sounds
+    // would all come at once when it goes on.
+    if (DetClock::Enabled() || id == 0 || NetplayUi::GameHeldForMenu()) {
         return;
     }
     for (auto& slot : g_pendingGameSounds) {
@@ -2470,6 +2474,7 @@ void Draw() noexcept {
     // thread as PADRead, so no concurrent access to the scanner's state.
     WiiRemoteInput::Poll();
     ApplyConfiguredMappings();
+    PortHotkeys::Poll();  // F1 / F5 / F9 and their controller chords
     PersistDisplayModeIfChanged();
     UpdateCursorAutoHide();
     UpdateBootShaderState();

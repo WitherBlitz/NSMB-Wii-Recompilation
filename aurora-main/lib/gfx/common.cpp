@@ -7,6 +7,7 @@
 #include "efb_ram_copy.hpp"
 #include "../internal.hpp"
 #include "../webgpu/gpu.hpp"
+#include "../gx/gx.hpp"
 #include "../gx/pipeline.hpp"
 #include "pipeline_cache.hpp"
 #include "tex_copy_conv.hpp"
@@ -1133,6 +1134,8 @@ static bool begin_frame_impl(bool clearEfb, bool capacityResume = false) {
   if (clearEfb && !capacityResume) {
     // Texture replacement switched on or off since the last frame (aurora_set_texture_replacements).
     texture_replacement::apply_pending();
+    // A save state was loaded since the last frame (aurora_invalidate_textures).
+    gx::apply_pending_texture_reset();
   }
   g_drawCallCount = 0;
   g_mergedDrawCallCount = 0;

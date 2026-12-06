@@ -488,3 +488,14 @@ void __GXFlushTextureState() {
   __gx->bpSent = 1;
 }
 }
+
+// Save states: the texture and TLUT object id counters (the guest's GXTexObj / GXTlutObj carry the ids;
+// a loaded state's objects keep theirs, so the counters go on from the state's).
+extern "C" void aurora_gx_get_object_ids(u32* tex, u32* tlut) {
+  *tex = sNextTexObjId;
+  *tlut = sNextTlutObjId;
+}
+extern "C" void aurora_gx_set_object_ids(u32 tex, u32 tlut) {
+  sNextTexObjId = tex;
+  sNextTlutObjId = tlut;
+}

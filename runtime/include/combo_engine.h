@@ -20,6 +20,10 @@
 // 4. When two combinations are held and one's members are part of the other's, the longer one wins.
 // 5. Conditions (the directions and tilt) never wait and are never taken: they keep doing their own
 //    thing and only gate a combination (Down + Jump doesn't delay or swallow Down).
+// 6. A combination with a leader (the port's hotkeys: View + RB saves a state) completes only when the
+//    leader was pressed first. The leader waits Setup::leaderWaitNs for the rest (held first, then the
+//    other button, as people press such a chord); its other members never wait for it unless the leader
+//    is already held, so the buttons of play (RB's shake) keep no delay.
 #include <algorithm>
 #include <cstdint>
 #include <utility>
@@ -33,12 +37,14 @@ constexpr size_t kMaxMembers = 3;
 struct Combo {
     int action = 0;
     std::vector<int> members;  // 2 or 3 codes
+    int leader = -1;           // rule 6: the member that must be pressed first, or -1
 };
 
 struct Setup {
     std::vector<Combo> combos;
     std::vector<int> singles;     // codes with a binding of their own
     std::vector<int> conditions;  // codes that only gate (directions, tilt)
+    uint64_t leaderWaitNs = kWaitNs;  // rule 6
 };
 
 class Engine {
@@ -82,7 +88,7 @@ public:
                 m_keys.push_back(Key{code, nowNs, false, false, false});
             }
         }
-        // The combinations held, members not committed to their singles.
+        // The combinations held, members not committed to their singles (and the leader pressed first).
         std::vector<const Combo*> held2;
         for (const Combo& combo : m_setup.combos) {
             bool all = true;
@@ -92,6 +98,13 @@ public:
                     all = false;
                     break;
                 }
+            }
+            if (all && combo.leader >= 0) {
+                const Key* lead = FindKey(combo.leader);
+                all = lead != nullptr && std::all_of(combo.members.begin(), combo.members.end(), [&](int member) {
+                          const Key* key = FindKey(member);
+                          return member == combo.leader || key->downNs >= lead->downNs;
+                      });
             }
             if (all) held2.push_back(&combo);
         }
@@ -119,7 +132,7 @@ public:
                 continue;
             }
             if (key.committed || !Contains(m_setup.singles, key.code)) continue;
-            if (nowNs - key.downNs < kWaitNs && CanStillComplete(key.code)) {
+            if (nowNs - key.downNs < WaitNs(key.code) && CanStillComplete(key.code)) {
                 m_silenced.push_back(key.code);
                 key.waiting = true;
             } else {
@@ -161,10 +174,16 @@ private:
         return nullptr;
     }
     const Key* FindKey(int code) const { return const_cast<Engine*>(this)->FindKey(code); }
-    // A combination with `code` none of whose other (non-condition) members has committed.
+    // A combination with `code` none of whose other (non-condition) members has committed. One with a
+    // leader (rule 6) only from the leader, or from another member pressed while the leader is held.
     bool CanStillComplete(int code) const {
         for (const Combo& combo : m_setup.combos) {
             if (!Contains(combo.members, code)) continue;
+            if (combo.leader >= 0 && code != combo.leader) {
+                const Key* lead = FindKey(combo.leader);
+                const Key* self = FindKey(code);
+                if (lead == nullptr || lead->committed || (self != nullptr && self->downNs < lead->downNs)) continue;
+            }
             const bool blocked = std::any_of(combo.members.begin(), combo.members.end(), [&](int member) {
                 const Key* key = FindKey(member);
                 return member != code && !IsCondition(member) && key != nullptr && key->committed;
@@ -172,6 +191,12 @@ private:
             if (!blocked) return true;
         }
         return false;
+    }
+    // How long `code`'s single waits for a combination: a leader's own wait (rule 6), else kWaitNs.
+    uint64_t WaitNs(int code) const {
+        const bool leads = std::any_of(m_setup.combos.begin(), m_setup.combos.end(),
+                                       [&](const Combo& combo) { return combo.leader == code; });
+        return leads ? std::max(kWaitNs, m_setup.leaderWaitNs) : kWaitNs;
     }
 
     Setup m_setup;
